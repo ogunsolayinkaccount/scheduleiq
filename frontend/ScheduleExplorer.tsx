@@ -18,6 +18,7 @@ import { formatDataDate, versionSelectLabel } from "./dateFormat";
 import {
   buildWbsTree, wbsTreeRoots, wbsSubtreeActivityCount, longestPathStatusLabel,
   longestPathCoverageMessage, isLongestPathFilterDisabled, bothViewWarning, wbsHierarchyLimitationMessage,
+  barColorFor, BAR_COLORS, fitToScreenPxPerDay, buildTimeTicks, type Zoom,
 } from "./scheduleExplorerFormat";
 
 const C = {
@@ -27,14 +28,16 @@ const C = {
   text: "#1c1410", muted: "#7a6454", muted2: "#a08870",
 };
 const API = "";
-const LONGEST_PATH_ONLY_COLOR = "#0891b2";
 
-type Zoom = "day" | "week" | "month" | "quarter";
 const PX_PER_DAY: Record<Zoom, number> = { day: 32, week: 10, month: 3.4, quarter: 1.15 };
 const ROW_HEIGHT = 30;
 const HEADER_HEIGHT = 44;
 const VIEWPORT_HEIGHT = 560;
 const BUFFER_ROWS = 8;
+const MIN_LEFT_WIDTH = 220;
+const MAX_LEFT_WIDTH = 640;
+const DEFAULT_LEFT_WIDTH_FULL = 420;
+const DEFAULT_LEFT_WIDTH_COMPACT = 260;
 
 type Filters = {
   wbsId: string; includeDescendants: boolean; area: string; status: string;
@@ -77,16 +80,6 @@ function parseD(v: any): Date | null {
 function daysBetween(a: Date, b: Date): number { return Math.round((b.getTime() - a.getTime()) / 86400000); }
 function fmtShort(d: Date | null): string { return d ? d.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" }) : "—"; }
 
-function barColorFor(r: any): string {
-  const crit = !!r.criticalActionable;
-  const longest = r.longestPathStatus === "YES";
-  if (crit && longest) return C.red;
-  if (longest) return LONGEST_PATH_ONLY_COLOR;
-  if (crit) return C.orange;
-  if (r.isMilestone) return C.purple;
-  return "#3b82f6";
-}
-
 function Select({ value, onChange, options, placeholder }: any) {
   return (
     <select value={value} onChange={e => onChange(e.target.value)}
@@ -124,6 +117,37 @@ export default function ScheduleExplorer({ projectId, versionId, versions }: {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const scrollRef = useRef<HTMLDivElement>(null);
+
+  // Fit to Screen + Compact Meeting View are the default for presentations
+  // (per explicit direction); a scheduler switches to a manual zoom level
+  // or expands the detail columns to investigate individual activities.
+  const [fitToScreen, setFitToScreen] = useState(true);
+  const [compactView, setCompactView] = useState(true);
+  const [leftWidth, setLeftWidth] = useState(DEFAULT_LEFT_WIDTH_COMPACT);
+  const ganttViewportRef = useRef<HTMLDivElement>(null);
+  const [ganttViewportWidth, setGanttViewportWidth] = useState(800);
+  const draggingRef = useRef(false);
+
+  useEffect(() => {
+    const el = ganttViewportRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(entries => {
+      for (const entry of entries) setGanttViewportWidth(entry.contentRect.width);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  useEffect(() => {
+    function onMove(e: MouseEvent) {
+      if (!draggingRef.current) return;
+      setLeftWidth(w => Math.min(MAX_LEFT_WIDTH, Math.max(MIN_LEFT_WIDTH, w + e.movementX)));
+    }
+    function onUp() { draggingRef.current = false; }
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => { window.removeEventListener("mousemove", onMove); window.removeEventListener("mouseup", onUp); };
+  }, []);
 
   const rows: any[] = data?.rows || [];
 
@@ -196,11 +220,13 @@ export default function ScheduleExplorer({ projectId, versionId, versions }: {
     return { rangeStart: min, rangeEnd: max };
   }, [rows, data?.currentDataDate]);
 
-  const pxPerDay = PX_PER_DAY[zoom];
-  const totalWidth = Math.max(600, daysBetween(rangeStart, rangeEnd) * pxPerDay);
+  const totalDays = Math.max(1, daysBetween(rangeStart, rangeEnd));
+  const pxPerDay = fitToScreen ? fitToScreenPxPerDay(ganttViewportWidth, totalDays, 0.8) : PX_PER_DAY[zoom];
+  const totalWidth = fitToScreen ? Math.max(ganttViewportWidth, totalDays * pxPerDay) : Math.max(600, totalDays * pxPerDay);
   const xFor = (d: Date | null) => d ? daysBetween(rangeStart, d) * pxPerDay : 0;
   const ddDate = parseD(data?.currentDataDate);
   const todayX = ddDate ? xFor(ddDate) : null;
+  const timeTicks = useMemo(() => buildTimeTicks(rangeStart, rangeEnd, zoom), [rangeStart, rangeEnd, zoom]);
 
   const startIdx = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - BUFFER_ROWS);
   const visibleCount = Math.ceil(VIEWPORT_HEIGHT / ROW_HEIGHT) + BUFFER_ROWS * 2;
@@ -220,6 +246,7 @@ export default function ScheduleExplorer({ projectId, versionId, versions }: {
   const coverage = data?.longestPathCoverage;
   const wbsHierarchySupport = data?.wbsHierarchySupport;
   const counts = data?.counts;
+  const selectedActivity = useMemo(() => rows.find(r => r.activityId === selectedId) || null, [rows, selectedId]);
 
   const exportUrl = projectId && versionId
     ? `${API}/api/projects/${projectId}/schedule-explorer/export/?${buildQuery(versionId, filters)}`
@@ -287,12 +314,21 @@ export default function ScheduleExplorer({ projectId, versionId, versions }: {
             )}
             <input value={filters.search} onChange={e => setFilters(f => ({ ...f, search: e.target.value }))} placeholder="Search activity ID or name…"
               style={{ background: C.card, border: `1px solid ${C.border}`, borderRadius: 7, padding: "6px 10px", fontSize: 12, fontFamily: "inherit", width: 200 }} />
+            <button onClick={() => setFitToScreen(true)} title="Scale the full date range to fit the available width"
+              style={{ background: fitToScreen ? C.accent : C.card, color: fitToScreen ? "#fff" : C.muted2, border: `1px solid ${fitToScreen ? C.accent : C.border}`, borderRadius: 7, padding: "5px 12px", cursor: "pointer", fontSize: 11, fontWeight: 700, fontFamily: "inherit" }}>
+              ⤢ Fit to Screen
+            </button>
             {(["day", "week", "month", "quarter"] as Zoom[]).map(z => (
-              <button key={z} onClick={() => setZoom(z)}
-                style={{ background: zoom === z ? C.accent : C.card, color: zoom === z ? "#fff" : C.muted2, border: `1px solid ${zoom === z ? C.accent : C.border}`, borderRadius: 7, padding: "5px 12px", cursor: "pointer", fontSize: 11, fontWeight: 700, fontFamily: "inherit", textTransform: "capitalize" }}>
+              <button key={z} onClick={() => { setZoom(z); setFitToScreen(false); }} title="Switch to a manual, horizontally-scrolling zoom level for detailed investigation"
+                style={{ background: !fitToScreen && zoom === z ? C.accent : C.card, color: !fitToScreen && zoom === z ? "#fff" : C.muted2, border: `1px solid ${!fitToScreen && zoom === z ? C.accent : C.border}`, borderRadius: 7, padding: "5px 12px", cursor: "pointer", fontSize: 11, fontWeight: 700, fontFamily: "inherit", textTransform: "capitalize" }}>
                 {z}
               </button>
             ))}
+            <button onClick={() => { setCompactView(v => !v); setLeftWidth(compactView ? DEFAULT_LEFT_WIDTH_FULL : DEFAULT_LEFT_WIDTH_COMPACT); }}
+              title="Compact Meeting View shows only Activity ID and Name on the left — Start/Finish/Float/Status move into the activity detail drawer below"
+              style={{ background: compactView ? C.accent : C.card, color: compactView ? "#fff" : C.muted2, border: `1px solid ${compactView ? C.accent : C.border}`, borderRadius: 7, padding: "5px 12px", cursor: "pointer", fontSize: 11, fontWeight: 700, fontFamily: "inherit" }}>
+              🗗 Compact Meeting View
+            </button>
             {exportUrl && (
               <a href={exportUrl} style={{ background: "transparent", border: `1px solid ${C.border}`, color: C.accent, borderRadius: 7, padding: "6px 13px", cursor: "pointer", fontSize: 11, fontWeight: 700, fontFamily: "inherit", textDecoration: "none", marginLeft: "auto" }}>
                 ⬇ Export to Excel
@@ -317,29 +353,41 @@ export default function ScheduleExplorer({ projectId, versionId, versions }: {
           </div>
 
           {/* ── Legend ── */}
-          <div style={{ display: "flex", gap: 14, flexWrap: "wrap", marginBottom: 10, fontSize: 10, color: C.muted2 }}>
-            <span><span style={{ display: "inline-block", width: 10, height: 10, background: C.red, borderRadius: 2, marginRight: 4 }} />Critical &amp; Longest Path</span>
-            <span><span style={{ display: "inline-block", width: 10, height: 10, background: C.orange, borderRadius: 2, marginRight: 4 }} />Critical only (Total Float ≤ 0)</span>
-            <span><span style={{ display: "inline-block", width: 10, height: 10, background: LONGEST_PATH_ONLY_COLOR, borderRadius: 2, marginRight: 4 }} />Longest Path only (P6-verified)</span>
-            <span><span style={{ display: "inline-block", width: 10, height: 10, background: C.purple, transform: "rotate(45deg)", marginRight: 4 }} />Milestone</span>
+          <div style={{ display: "flex", gap: 14, flexWrap: "wrap", marginBottom: 10, fontSize: 10, color: C.muted2, alignItems: "center" }}>
+            <span><span style={{ display: "inline-block", width: 14, height: 10, background: BAR_COLORS.both, borderRadius: 3, marginRight: 5 }} />Critical &amp; Longest Path</span>
+            <span><span style={{ display: "inline-block", width: 14, height: 10, background: BAR_COLORS.criticalOnly, borderRadius: 3, marginRight: 5 }} />Critical only (Total Float ≤ 0)</span>
+            <span><span style={{ display: "inline-block", width: 14, height: 10, background: BAR_COLORS.longestOnly, borderRadius: 3, marginRight: 5 }} />Longest Path only (P6-verified)</span>
+            <span><span style={{ display: "inline-block", width: 14, height: 10, background: BAR_COLORS.normal, borderRadius: 3, marginRight: 5 }} />Neither</span>
+            <span><span style={{ display: "inline-block", width: 10, height: 10, background: BAR_COLORS.milestone, transform: "rotate(45deg)", marginRight: 6 }} />Milestone</span>
+            <span><span style={{ display: "inline-block", width: 2, height: 10, background: C.gold, marginRight: 5 }} />Data Date</span>
           </div>
 
-          {/* ── L-shaped Gantt grid ── */}
+          {/* ── L-shaped Gantt grid — full width, resizable divider ── */}
           <div
             ref={scrollRef}
             onScroll={e => setScrollTop((e.target as HTMLDivElement).scrollTop)}
-            style={{ display: "flex", alignItems: "flex-start", height: VIEWPORT_HEIGHT, overflowY: "auto", overflowX: "hidden", border: `1px solid ${C.border}`, borderRadius: 10, background: C.card }}
+            style={{ display: "flex", alignItems: "flex-start", width: "100%", height: VIEWPORT_HEIGHT, overflowY: "auto", overflowX: "hidden", border: `1px solid ${C.border}`, borderRadius: 10, background: C.card }}
           >
-            {/* LEFT — sticky activity info */}
-            <div style={{ width: 430, flexShrink: 0, borderRight: `1px solid ${C.border}` }}>
+            {/* LEFT — sticky activity info (Compact Meeting View shows only ID + Name) */}
+            <div style={{ width: leftWidth, flexShrink: 0, borderRight: `1px solid ${C.border}` }}>
               <div style={{ position: "sticky", top: 0, zIndex: 3, display: "flex", height: HEADER_HEIGHT, background: C.card2, borderBottom: `1px solid ${C.border}`, alignItems: "center" }}>
-                <div style={{ width: 140, padding: "0 8px", fontSize: 10, fontWeight: 700, color: C.muted, textTransform: "uppercase" }}>WBS / Activity ID</div>
-                <div style={{ width: 170, padding: "0 8px", fontSize: 10, fontWeight: 700, color: C.muted, textTransform: "uppercase" }}>Name / Dates</div>
-                <div style={{ width: 60, padding: "0 8px", fontSize: 10, fontWeight: 700, color: C.muted, textTransform: "uppercase" }}>Float</div>
-                <div style={{ width: 60, padding: "0 8px", fontSize: 10, fontWeight: 700, color: C.muted, textTransform: "uppercase" }}>Status</div>
+                {compactView ? (
+                  <>
+                    <div style={{ width: 110, padding: "0 8px", fontSize: 10, fontWeight: 700, color: C.muted, textTransform: "uppercase" }}>Activity ID</div>
+                    <div style={{ flex: 1, padding: "0 8px", fontSize: 10, fontWeight: 700, color: C.muted, textTransform: "uppercase" }}>Activity Name</div>
+                  </>
+                ) : (
+                  <>
+                    <div style={{ width: 140, padding: "0 8px", fontSize: 10, fontWeight: 700, color: C.muted, textTransform: "uppercase" }}>WBS / Activity ID</div>
+                    <div style={{ width: 170, padding: "0 8px", fontSize: 10, fontWeight: 700, color: C.muted, textTransform: "uppercase" }}>Name / Dates</div>
+                    <div style={{ width: 60, padding: "0 8px", fontSize: 10, fontWeight: 700, color: C.muted, textTransform: "uppercase" }}>Float</div>
+                    <div style={{ width: 60, padding: "0 8px", fontSize: 10, fontWeight: 700, color: C.muted, textTransform: "uppercase" }}>Status</div>
+                  </>
+                )}
               </div>
               <div style={{ height: topSpacer }} />
               {displayRows.slice(startIdx, endIdx).map((row, i) => {
+                const zebra = (startIdx + i) % 2 === 1;
                 if (row.type === "wbs") {
                   const collapsed = collapsedWbs.has(row.key);
                   return (
@@ -352,31 +400,58 @@ export default function ScheduleExplorer({ projectId, versionId, versions }: {
                 const a = row.activity;
                 const isSel = selectedId === a.activityId;
                 const inChain = drivingChainActivityIds.has(a.activityId);
+                const rowBg = isSel ? `${C.accent}12` : inChain ? `${C.gold}10` : zebra ? C.bg : "transparent";
                 return (
                   <div key={`act-${a.activityId}-${startIdx + i}`} onClick={() => setSelectedId(isSel ? null : a.activityId)}
-                    style={{ height: ROW_HEIGHT, display: "flex", alignItems: "center", cursor: "pointer", background: isSel ? `${C.accent}12` : inChain ? `${C.gold}10` : "transparent", borderBottom: `1px solid ${C.border}` }}>
-                    <div style={{ width: 140, padding: "0 8px", fontSize: 11, fontFamily: "monospace", color: C.accent, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{a.activityId}</div>
-                    <div style={{ width: 170, padding: "0 8px", overflow: "hidden" }}>
-                      <div style={{ fontSize: 11, color: C.text, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={a.activityName}>{a.activityName}</div>
-                      <div style={{ fontSize: 9, color: C.muted2 }}>{fmtShort(parseD(a.currentStart))} → {fmtShort(parseD(a.currentFinish))}</div>
-                    </div>
-                    <div style={{ width: 60, padding: "0 8px", fontSize: 11, color: a.currentTotalFloat != null && a.currentTotalFloat < 0 ? C.red : C.text }}>{a.currentTotalFloat == null ? "—" : `${a.currentTotalFloat}d`}</div>
-                    <div style={{ width: 60, padding: "0 8px", fontSize: 10, color: C.muted2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{a.activityStatus}</div>
+                    style={{ height: ROW_HEIGHT, display: "flex", alignItems: "center", cursor: "pointer", background: rowBg, borderBottom: `1px solid ${C.border}` }}>
+                    {compactView ? (
+                      <>
+                        <div style={{ width: 110, padding: "0 8px", fontSize: 11, fontFamily: "monospace", color: C.accent, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{a.activityId}</div>
+                        <div style={{ flex: 1, padding: "0 8px", fontSize: 12, fontWeight: 600, color: C.text, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={a.activityName}>{a.activityName}</div>
+                      </>
+                    ) : (
+                      <>
+                        <div style={{ width: 140, padding: "0 8px", fontSize: 11, fontFamily: "monospace", color: C.accent, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{a.activityId}</div>
+                        <div style={{ width: 170, padding: "0 8px", overflow: "hidden" }}>
+                          <div style={{ fontSize: 11, color: C.text, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={a.activityName}>{a.activityName}</div>
+                          <div style={{ fontSize: 9, color: C.muted2 }}>{fmtShort(parseD(a.currentStart))} → {fmtShort(parseD(a.currentFinish))}</div>
+                        </div>
+                        <div style={{ width: 60, padding: "0 8px", fontSize: 11, color: a.currentTotalFloat != null && a.currentTotalFloat < 0 ? C.red : C.text }}>{a.currentTotalFloat == null ? "—" : `${a.currentTotalFloat}d`}</div>
+                        <div style={{ width: 60, padding: "0 8px", fontSize: 10, color: C.muted2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{a.activityStatus}</div>
+                      </>
+                    )}
                   </div>
                 );
               })}
               <div style={{ height: bottomSpacer }} />
             </div>
 
-            {/* RIGHT — time-scaled, horizontally scrolling Gantt */}
-            <div style={{ flex: 1, overflowX: "auto", overflowY: "hidden" }}>
+            {/* RESIZABLE DIVIDER */}
+            <div
+              onMouseDown={() => { draggingRef.current = true; }}
+              title="Drag to resize the activity detail columns"
+              style={{ width: 6, flexShrink: 0, cursor: "col-resize", background: C.border, alignSelf: "stretch" }}
+            />
+
+            {/* RIGHT — time-scaled Gantt; horizontal scroll only when a manual zoom is active */}
+            <div ref={ganttViewportRef} style={{ flex: 1, overflowX: fitToScreen ? "hidden" : "auto", overflowY: "hidden" }}>
               <div style={{ width: totalWidth, position: "relative" }}>
-                <div style={{ position: "sticky", top: 0, zIndex: 2, height: HEADER_HEIGHT, background: C.card2, borderBottom: `1px solid ${C.border}` }} />
+                <div style={{ position: "sticky", top: 0, zIndex: 2, height: HEADER_HEIGHT, background: C.card2, borderBottom: `1px solid ${C.border}` }}>
+                  {timeTicks.filter(t => t.major).map(t => (
+                    <div key={`ticklabel-${t.dayOffset}`} style={{ position: "absolute", left: t.dayOffset * pxPerDay + 4, top: 6, fontSize: 10, fontWeight: 700, color: C.muted, whiteSpace: "nowrap" }}>{t.label}</div>
+                  ))}
+                </div>
                 <div style={{ position: "relative", height: topSpacer }} />
-                {todayX !== null && <div title="Data Date" style={{ position: "absolute", left: todayX, top: HEADER_HEIGHT, bottom: 0, width: 1, background: C.gold, zIndex: 1 }} />}
+                {timeTicks.map(t => (
+                  <div key={`grid-${t.dayOffset}`} style={{ position: "absolute", left: t.dayOffset * pxPerDay, top: HEADER_HEIGHT, bottom: 0, width: 1, background: t.major ? C.border : `${C.border}80`, zIndex: 0 }} />
+                ))}
+                {todayX !== null && (
+                  <div title={`Data Date — ${formatDataDate(data.currentDataDate)}`} style={{ position: "absolute", left: todayX, top: HEADER_HEIGHT, bottom: 0, width: 2, background: C.gold, zIndex: 1, boxShadow: `0 0 0 1px ${C.gold}40` }} />
+                )}
                 {displayRows.slice(startIdx, endIdx).map((row, i) => {
+                  const zebra = (startIdx + i) % 2 === 1;
                   if (row.type === "wbs") {
-                    return <div key={`twbs-${startIdx + i}`} style={{ height: ROW_HEIGHT, borderBottom: `1px solid ${C.border}`, background: C.panel }} />;
+                    return <div key={`twbs-${startIdx + i}`} style={{ height: ROW_HEIGHT, borderBottom: `1px solid ${C.border}`, background: C.panel, position: "relative", zIndex: 1 }} />;
                   }
                   const a = row.activity;
                   const bs = parseD(a.currentStart), bf = parseD(a.currentFinish);
@@ -384,15 +459,20 @@ export default function ScheduleExplorer({ projectId, versionId, versions }: {
                   const color = barColorFor(a);
                   const isSel = selectedId === a.activityId;
                   const inChain = drivingChainActivityIds.has(a.activityId);
+                  const rowBg = isSel ? `${C.accent}08` : zebra ? `${C.bg}c0` : "transparent";
                   return (
-                    <div key={`tact-${a.activityId}-${startIdx + i}`} style={{ height: ROW_HEIGHT, position: "relative", borderBottom: `1px solid ${C.border}`, background: isSel ? `${C.accent}08` : "transparent" }}>
+                    <div key={`tact-${a.activityId}-${startIdx + i}`} style={{ height: ROW_HEIGHT, position: "relative", borderBottom: `1px solid ${C.border}`, background: rowBg, zIndex: 1 }}>
                       {a.isMilestone ? (
                         <div title={`${a.activityId} — ${a.activityName}`} onClick={() => setSelectedId(isSel ? null : a.activityId)}
-                          style={{ position: "absolute", left: left - 6, top: 6, width: 12, height: 12, background: C.purple, transform: "rotate(45deg)", cursor: "pointer", border: isSel ? `2px solid ${C.text}` : "none" }} />
+                          style={{ position: "absolute", left: left - 7, top: 8, width: 14, height: 14, background: BAR_COLORS.milestone, transform: "rotate(45deg)", cursor: "pointer", border: isSel ? `2px solid ${C.text}` : "1px solid rgba(0,0,0,0.25)" }} />
                       ) : (
                         <div title={`${a.activityId} — ${a.activityName}\nFloat: ${a.currentTotalFloat ?? "—"}d · Critical: ${a.criticalActionable ? "Yes" : "No"} · Longest Path: ${longestPathStatusLabel(a.longestPathStatus)}`}
                           onClick={() => setSelectedId(isSel ? null : a.activityId)}
-                          style={{ position: "absolute", left, top: 7, width, height: 16, borderRadius: 3, background: `${color}30`, border: `1.5px solid ${color}`, cursor: "pointer", outline: inChain ? `2px solid ${C.gold}` : "none" }} />
+                          style={{
+                            position: "absolute", left, top: 6, width, height: 18, borderRadius: 5, background: color, cursor: "pointer",
+                            border: isSel ? `2px solid ${C.text}` : "1px solid rgba(0,0,0,0.25)",
+                            boxShadow: inChain ? `0 0 0 2px ${C.gold}` : "none",
+                          }} />
                       )}
                     </div>
                   );
@@ -404,6 +484,17 @@ export default function ScheduleExplorer({ projectId, versionId, versions }: {
 
           {selectedId && (
             <div style={{ marginTop: 10, background: C.panel, border: `1px solid ${C.border}`, borderRadius: 8, padding: 12 }}>
+              {selectedActivity && (
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 18, marginBottom: 10, paddingBottom: 10, borderBottom: `1px solid ${C.border}` }}>
+                  <div><span style={{ fontSize: 10, color: C.muted, textTransform: "uppercase" }}>Activity</span><div style={{ fontSize: 12, fontWeight: 700, color: C.text }}>{selectedActivity.activityId} — {selectedActivity.activityName}</div></div>
+                  <div><span style={{ fontSize: 10, color: C.muted, textTransform: "uppercase" }}>Start</span><div style={{ fontSize: 12, fontWeight: 700, color: C.text }}>{fmtShort(parseD(selectedActivity.currentStart))}</div></div>
+                  <div><span style={{ fontSize: 10, color: C.muted, textTransform: "uppercase" }}>Finish</span><div style={{ fontSize: 12, fontWeight: 700, color: C.text }}>{fmtShort(parseD(selectedActivity.currentFinish))}</div></div>
+                  <div><span style={{ fontSize: 10, color: C.muted, textTransform: "uppercase" }}>Total Float</span><div style={{ fontSize: 12, fontWeight: 700, color: selectedActivity.currentTotalFloat != null && selectedActivity.currentTotalFloat < 0 ? C.red : C.text }}>{selectedActivity.currentTotalFloat == null ? "—" : `${selectedActivity.currentTotalFloat}d`}</div></div>
+                  <div><span style={{ fontSize: 10, color: C.muted, textTransform: "uppercase" }}>Status</span><div style={{ fontSize: 12, fontWeight: 700, color: C.text }}>{selectedActivity.activityStatus || "—"}</div></div>
+                  <div><span style={{ fontSize: 10, color: C.muted, textTransform: "uppercase" }}>Longest Path</span><div style={{ fontSize: 12, fontWeight: 700, color: C.text }}>{longestPathStatusLabel(selectedActivity.longestPathStatus)}</div></div>
+                  <div><span style={{ fontSize: 10, color: C.muted, textTransform: "uppercase" }}>WBS</span><div style={{ fontSize: 12, fontWeight: 700, color: C.text }}>{selectedActivity.wbs || "—"}</div></div>
+                </div>
+              )}
               <div style={{ fontSize: 11, fontWeight: 800, color: C.text, marginBottom: 4 }}>
                 Driving Path Trace — {selectedId} <span style={{ color: C.muted2, fontWeight: 400 }}>(heuristic — lowest Total Float wins at each hop; NOT a confirmed P6 Longest Path recalculation)</span>
               </div>

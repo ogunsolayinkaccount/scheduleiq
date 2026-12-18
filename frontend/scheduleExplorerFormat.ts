@@ -198,3 +198,94 @@ export function bothViewWarning(coverage: LongestPathCoverage): string | null {
   const unverified = coverage.total - verified;
   return `Longest Path coverage is incomplete (${unverified} of ${coverage.total} activities unverified) — "Both" may be missing Longest Path activities among them.`;
 }
+
+// ─── Gantt bar appearance (presentation only — classification itself is
+// always server-computed criticalActionable / longestPathStatus; this only
+// maps those two already-known flags to a display color) ──────────────────
+
+export type PathBarColorInput = { criticalActionable?: boolean | null; longestPathStatus?: string | null };
+
+export const BAR_COLORS = {
+  both: "#581c87",        // critical AND verified longest path — deep purple
+  longestOnly: "#1d4ed8", // verified longest path only — deep blue
+  criticalOnly: "#b91c1c", // critical (Total Float <= 0) only — dark red
+  normal: "#64748b",      // neither — neutral slate, kept visible against the background
+  milestone: "#a855f7",   // milestone diamond — a distinct purple, never used for bars
+};
+
+export function barColorFor(row: PathBarColorInput): string {
+  const crit = !!row.criticalActionable;
+  const longest = row.longestPathStatus === "YES";
+  if (crit && longest) return BAR_COLORS.both;
+  if (longest) return BAR_COLORS.longestOnly;
+  if (crit) return BAR_COLORS.criticalOnly;
+  return BAR_COLORS.normal;
+}
+
+// ─── Fit to Screen scaling ──────────────────────────────────────────────
+
+/**
+ * Pixels-per-day so the full date range exactly fills containerWidthPx,
+ * never below minPxPerDay (a floor below which bars/labels stop being
+ * readable). Falls back to minPxPerDay for a degenerate (zero-width or
+ * zero-length) input rather than dividing by zero.
+ */
+export function fitToScreenPxPerDay(containerWidthPx: number, totalDays: number, minPxPerDay = 0.5): number {
+  if (totalDays <= 0 || containerWidthPx <= 0) return minPxPerDay;
+  return Math.max(minPxPerDay, containerWidthPx / totalDays);
+}
+
+// ─── Time-axis ticks (gridlines + date labels) ─────────────────────────
+
+export type Zoom = "day" | "week" | "month" | "quarter";
+export type TimeTick = { dayOffset: number; label: string; major: boolean };
+
+function startOfWeekMonday(d: Date): Date {
+  const out = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  const diff = (out.getDay() + 6) % 7; // days since the most recent Monday
+  out.setDate(out.getDate() - diff);
+  return out;
+}
+
+/**
+ * Tick marks for the Gantt's time axis, one granularity per zoom level.
+ * `dayOffset` is days from rangeStart (matches the same xFor() convention
+ * the bars themselves use), so a tick and a bar at the same date always
+ * line up. "day" zoom emits an unlabeled minor tick for every day plus a
+ * labeled major tick on each Monday, since a daily grid with every date
+ * labeled would be unreadable.
+ */
+export function buildTimeTicks(rangeStart: Date, rangeEnd: Date, zoom: Zoom): TimeTick[] {
+  const dayMs = 86400000;
+  const dayOffset = (d: Date) => Math.round((d.getTime() - rangeStart.getTime()) / dayMs);
+  const ticks: TimeTick[] = [];
+
+  if (zoom === "day") {
+    let d = new Date(rangeStart.getFullYear(), rangeStart.getMonth(), rangeStart.getDate());
+    while (d <= rangeEnd) {
+      const isMonday = d.getDay() === 1;
+      ticks.push({ dayOffset: dayOffset(d), label: isMonday ? d.toLocaleDateString("en-US", { month: "short", day: "numeric" }) : "", major: isMonday });
+      d = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1);
+    }
+  } else if (zoom === "week") {
+    let d = startOfWeekMonday(rangeStart);
+    while (d <= rangeEnd) {
+      ticks.push({ dayOffset: dayOffset(d), label: d.toLocaleDateString("en-US", { month: "short", day: "numeric" }), major: true });
+      d = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 7);
+    }
+  } else if (zoom === "month") {
+    let d = new Date(rangeStart.getFullYear(), rangeStart.getMonth(), 1);
+    while (d <= rangeEnd) {
+      ticks.push({ dayOffset: dayOffset(d), label: d.toLocaleDateString("en-US", { month: "short", year: "numeric" }), major: true });
+      d = new Date(d.getFullYear(), d.getMonth() + 1, 1);
+    }
+  } else {
+    let d = new Date(rangeStart.getFullYear(), Math.floor(rangeStart.getMonth() / 3) * 3, 1);
+    while (d <= rangeEnd) {
+      const q = Math.floor(d.getMonth() / 3) + 1;
+      ticks.push({ dayOffset: dayOffset(d), label: `Q${q} ${d.getFullYear()}`, major: true });
+      d = new Date(d.getFullYear(), d.getMonth() + 3, 1);
+    }
+  }
+  return ticks;
+}

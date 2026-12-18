@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   buildWbsTree, wbsTreeRoots, wbsSubtreeActivityCount, longestPathStatusLabel, isLongestPathVerified,
   longestPathCoverageMessage, isLongestPathFilterDisabled, bothViewWarning, wbsHierarchyLimitationMessage,
+  barColorFor, BAR_COLORS, fitToScreenPxPerDay, buildTimeTicks,
 } from "../.tmp-test/scheduleExplorerFormat.js";
 
 test("buildWbsTree gives similarly-named WBS branches under different parents distinct keys", () => {
@@ -160,4 +161,82 @@ test("wbsHierarchyLimitationMessage warns about exact-match-only filtering when 
 
 test("wbsHierarchyLimitationMessage is null for an empty schedule", () => {
   assert.equal(wbsHierarchyLimitationMessage({ hasHierarchy: false, rowsWithHierarchy: 0, total: 0 }), null);
+});
+
+// ─── barColorFor ──────────────────────────────────────────────────────
+
+test("barColorFor maps critical AND verified longest path to deep purple", () => {
+  assert.equal(barColorFor({ criticalActionable: true, longestPathStatus: "YES" }), BAR_COLORS.both);
+});
+
+test("barColorFor maps verified longest path only to deep blue", () => {
+  assert.equal(barColorFor({ criticalActionable: false, longestPathStatus: "YES" }), BAR_COLORS.longestOnly);
+});
+
+test("barColorFor maps critical only to dark red", () => {
+  assert.equal(barColorFor({ criticalActionable: true, longestPathStatus: "NO" }), BAR_COLORS.criticalOnly);
+});
+
+test("barColorFor maps neither critical nor longest path to the neutral color", () => {
+  assert.equal(barColorFor({ criticalActionable: false, longestPathStatus: "NO" }), BAR_COLORS.normal);
+  assert.equal(barColorFor({ criticalActionable: false, longestPathStatus: "UNAVAILABLE" }), BAR_COLORS.normal);
+});
+
+// ─── fitToScreenPxPerDay ──────────────────────────────────────────────
+
+test("fitToScreenPxPerDay fills the container exactly across the full day range", () => {
+  assert.equal(fitToScreenPxPerDay(800, 100), 8);
+});
+
+test("fitToScreenPxPerDay never drops below the minimum readable px/day", () => {
+  assert.equal(fitToScreenPxPerDay(100, 1000, 0.5), 0.5);
+});
+
+test("fitToScreenPxPerDay falls back to the minimum for a degenerate range instead of dividing by zero", () => {
+  assert.equal(fitToScreenPxPerDay(800, 0), 0.5);
+  assert.equal(fitToScreenPxPerDay(0, 100), 0.5);
+});
+
+// ─── buildTimeTicks ───────────────────────────────────────────────────
+
+const DAY_MS = 86400000;
+function expectedOffset(from, to) { return Math.round((to.getTime() - from.getTime()) / DAY_MS); }
+
+test("buildTimeTicks (day zoom) ticks every day, labeling only Mondays as major", () => {
+  const start = new Date(2026, 0, 5); // Monday
+  const end = new Date(2026, 0, 8);   // Thursday
+  const ticks = buildTimeTicks(start, end, "day");
+  assert.equal(ticks.length, 4);
+  assert.deepEqual(ticks.map(t => t.dayOffset), [0, 1, 2, 3]);
+  assert.equal(ticks[0].major, true);
+  assert.notEqual(ticks[0].label, "");
+  assert.equal(ticks[1].major, false);
+  assert.equal(ticks[1].label, "");
+});
+
+test("buildTimeTicks (week zoom) ticks every Monday, aligned even when rangeStart isn't one", () => {
+  const start = new Date(2026, 0, 1); // Thursday
+  const end = new Date(2026, 0, 20);
+  const ticks = buildTimeTicks(start, end, "week");
+  const mondays = [new Date(2025, 11, 29), new Date(2026, 0, 5), new Date(2026, 0, 12), new Date(2026, 0, 19)];
+  assert.deepEqual(ticks.map(t => t.dayOffset), mondays.map(d => expectedOffset(start, d)));
+  assert.ok(ticks.every(t => t.major));
+});
+
+test("buildTimeTicks (month zoom) ticks the first of every covered month", () => {
+  const start = new Date(2026, 0, 5);
+  const end = new Date(2026, 2, 10);
+  const ticks = buildTimeTicks(start, end, "month");
+  const firsts = [new Date(2026, 0, 1), new Date(2026, 1, 1), new Date(2026, 2, 1)];
+  assert.deepEqual(ticks.map(t => t.dayOffset), firsts.map(d => expectedOffset(start, d)));
+  assert.deepEqual(ticks.map(t => t.label), ["Jan 2026", "Feb 2026", "Mar 2026"]);
+});
+
+test("buildTimeTicks (quarter zoom) ticks the first of every covered quarter", () => {
+  const start = new Date(2026, 0, 5);
+  const end = new Date(2026, 9, 1);
+  const ticks = buildTimeTicks(start, end, "quarter");
+  const starts = [new Date(2026, 0, 1), new Date(2026, 3, 1), new Date(2026, 6, 1), new Date(2026, 9, 1)];
+  assert.deepEqual(ticks.map(t => t.dayOffset), starts.map(d => expectedOffset(start, d)));
+  assert.deepEqual(ticks.map(t => t.label), ["Q1 2026", "Q2 2026", "Q3 2026", "Q4 2026"]);
 });
