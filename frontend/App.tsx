@@ -18,6 +18,10 @@ import VarianceIntelligence from "./VarianceIntelligence";
 import Intelligence from "./Intelligence";
 import Dashboard from "./Dashboard";
 import FieldDashboard from "./FieldDashboard";
+import CommandCenter from "./CommandCenter";
+import TimeMachine from "./TimeMachine";
+import Sidebar from "./Sidebar";
+import { ThemeProvider } from "./theme";
 import IssueRegister from "./IssueRegister";
 import Reports from "./Reports";
 import DeletedVersions from "./DeletedVersions";
@@ -1142,6 +1146,7 @@ function Header({files,selectedIds,onSelectionChange,onSelectFiles,onReset,view,
   const isForward=dataDate>todayStr;
   const isPast=dataDate<todayStr;
   const nav=[
+    {id:"commandCenter", label:"Command Center", icon:"🧭", highlight:true},
     {id:"dashboard", label:"Dashboard",    icon:"📌", highlight:true},
     {id:"fieldDashboard", label:"Field Dashboard", icon:"🏗️", highlight:true},
     {id:"portfolio", label:"Portfolio",    icon:"🏢"},
@@ -1184,46 +1189,61 @@ function Header({files,selectedIds,onSelectionChange,onSelectFiles,onReset,view,
             Schedule<span style={{color:C.gold}}>IQ</span>
           </span>
         </div>
-        <ProjectSelector files={files} selectedIds={selectedIds} onChange={onSelectionChange} onDelete={onDeleteProject}/>
-        <IntelligenceSync files={files}/>
+        {/* ScheduleIQ 2.0 §4: ProjectSelector/IntelligenceSync/GlobalSearch/
+            Data Date here all belong to the LEGACY, session-only, client-
+            uploaded-files context — a different system from the Command
+            Center's own database-backed project/version selector. Showing
+            both at once ("All Projects" + a global Data Date, alongside a
+            separate Command Center project picker) is exactly the
+            ambiguity flagged in review, so they're hidden (not merged —
+            merging them without a verified architecture plan is explicitly
+            out of scope) whenever Command Center is the active view. */}
+        {view!=="commandCenter"&&view!=="timeMachine"&&(
+          <>
+            <ProjectSelector files={files} selectedIds={selectedIds} onChange={onSelectionChange} onDelete={onDeleteProject}/>
+            <IntelligenceSync files={files}/>
 
-        {/* ── Global Search ── */}
-        {allActivities?.length>0&&<GlobalSearch allActivities={allActivities} onGoToActivity={onGoToActivity}/>}
+            {/* ── Global Search ── */}
+            {allActivities?.length>0&&<GlobalSearch allActivities={allActivities} onGoToActivity={onGoToActivity}/>}
 
-        {/* ── Data Date ── */}
-        <div style={{display:"flex",alignItems:"center",gap:6,background:C.card,border:`1px solid ${isForward?C.gold:isPast?C.purple:C.border}`,borderRadius:9,padding:"6px 12px",flexShrink:0}}>
-          <div>
-            <div style={{fontSize:9,color:isForward?C.gold:isPast?C.purple:C.muted,textTransform:"uppercase",letterSpacing:"0.08em",marginBottom:1}}>
-              {isForward?"📅 Forward View":isPast?"📅 Historical":"📅 Data Date"}
+            {/* ── Data Date ── */}
+            <div style={{display:"flex",alignItems:"center",gap:6,background:C.card,border:`1px solid ${isForward?C.gold:isPast?C.purple:C.border}`,borderRadius:9,padding:"6px 12px",flexShrink:0}}>
+              <div>
+                <div style={{fontSize:9,color:isForward?C.gold:isPast?C.purple:C.muted,textTransform:"uppercase",letterSpacing:"0.08em",marginBottom:1}}>
+                  {isForward?"📅 Forward View":isPast?"📅 Historical":"📅 Data Date"}
+                </div>
+                <input
+                  type="date"
+                  value={dataDate}
+                  onChange={e=>onDataDateChange(e.target.value)}
+                  style={{background:"transparent",border:"none",outline:"none",color:isForward?C.gold:isPast?C.purple:C.text,fontSize:12,fontFamily:"inherit",cursor:"pointer",fontWeight:600}}
+                />
+              </div>
+              {dataDate!==todayStr&&(
+                <button onClick={()=>onResetDataDateToToday(todayStr)}
+                  title="Reset to today (session projection only — does not change the schedule's stored Data Date)"
+                  style={{background:"transparent",border:"none",color:C.muted,cursor:"pointer",fontSize:12,padding:0,lineHeight:1}}>✕</button>
+              )}
             </div>
-            <input
-              type="date"
-              value={dataDate}
-              onChange={e=>onDataDateChange(e.target.value)}
-              style={{background:"transparent",border:"none",outline:"none",color:isForward?C.gold:isPast?C.purple:C.text,fontSize:12,fontFamily:"inherit",cursor:"pointer",fontWeight:600}}
-            />
-          </div>
-          {dataDate!==todayStr&&(
-            <button onClick={()=>onResetDataDateToToday(todayStr)}
-              title="Reset to today (session projection only — does not change the schedule's stored Data Date)"
-              style={{background:"transparent",border:"none",color:C.muted,cursor:"pointer",fontSize:12,padding:0,lineHeight:1}}>✕</button>
-          )}
-        </div>
+          </>
+        )}
+        {(view==="commandCenter"||view==="timeMachine")&&(
+          <span style={{fontSize:11,color:C.muted2,fontStyle:"italic"}}>
+            Project, version, and Data Date for {view==="commandCenter"?"Command Center":"Time Machine"} are selected below — this bar's legacy project list and session Data Date don't apply here.
+          </span>
+        )}
 
         <input ref={addRef} type="file" accept=".xer,.xlsx,.xls,.csv,.xml,.pdf,.mpp" multiple onChange={e=>{const fl=Array.from(e.target.files||[]);if(fl.length)onSelectFiles(fl);(e.target as HTMLInputElement).value="";}} style={{display:"none"}}/>
         <button onClick={()=>addRef.current?.click()} style={{background:"rgba(0,200,240,0.08)",border:`1px solid ${C.accent}`,color:C.accent,borderRadius:8,padding:"7px 14px",cursor:"pointer",fontSize:12,fontFamily:"inherit",fontWeight:600,whiteSpace:"nowrap"}}>+ Add Files</button>
         <button onClick={onReset} style={{background:"transparent",border:`1px solid ${C.border}`,color:C.muted2,borderRadius:8,padding:"7px 14px",cursor:"pointer",fontSize:12,fontFamily:"inherit",whiteSpace:"nowrap",marginLeft:"auto"}}>↩ New Session</button>
         <UserBadge/>
       </div>
-      <div style={{display:"flex",padding:"0 14px",gap:0,flexWrap:"wrap"}}>
-        {nav.map((v:any)=>v.children?(
-          <NavDropdown key={v.id} item={v} view={view} setView={setView}/>
-        ):(
-          <button key={v.id} onClick={()=>setView(v.id)} style={{background:v.highlight&&view!==v.id?"rgba(212,168,67,0.07)":"transparent",border:"none",borderBottom:`2px solid ${view===v.id?C.accent:"transparent"}`,color:view===v.id?C.accent:v.highlight?C.gold:C.muted2,padding:"8px 11px",cursor:"pointer",fontSize:12,fontFamily:"inherit",fontWeight:view===v.id?800:700,display:"flex",alignItems:"center",gap:4,whiteSpace:"nowrap",transition:"all 0.13s"}}>
-            <span style={{fontSize:12}}>{v.icon}</span>{v.label}{v.highlight&&view!==v.id&&<span style={{fontSize:8,background:C.gold,color:"#000",borderRadius:4,padding:"1px 4px",fontWeight:700,marginLeft:2}}>NEW</span>}
-          </button>
-        ))}
-      </div>
+      {/* ScheduleIQ 2.0: the old flat ~27-item horizontal nav row that used
+          to render here was replaced by the left Sidebar (see Sidebar.tsx /
+          navigation.ts) — every destination it held is still reachable
+          there, grouped, with nothing removed (see navigation.test.mjs's
+          regression test). `nav`/`view`/`setView` are kept above only so
+          this diff stays minimal; nothing else in Header reads them now. */}
     </div>
   );
 }
@@ -6000,13 +6020,13 @@ export default function App(){
   if(!user){
     return <Login/>;
   }
-  return <AppShell/>;
+  return <ThemeProvider><AppShell/></ThemeProvider>;
 }
 
 function AppShell(){
   const [files,setFiles]=useState<any[]>([]);
   const [selectedIds,setSelectedIds]=useState<any[]>([]);
-  const [view,setView]=useState("portfolio");
+  const [view,setView]=useState("commandCenter");
   // Set right after a successful Import Center commit when the user picks a
   // quick-action ("View Update Intelligence" etc.) — lets those backend-
   // driven workspaces (which own their own project selector) pre-select the
@@ -6031,6 +6051,15 @@ function AppShell(){
   // One-shot filter seed for Variance Intelligence — Field Dashboard's
   // Schedule Variance & Completion panel (Warning/High Exposure drill-down).
   const [preferredAssessmentFilter,setPreferredAssessmentFilter]=useState<string|undefined>(undefined);
+  // One-shot deep-link hint from the Command Center — which Field
+  // Dashboard panel to land already-expanded on.
+  const [preferredExpandPanel,setPreferredExpandPanel]=useState<"quality"|"explorer"|"weekly"|undefined>(undefined);
+  const handleCommandCenterNavigate=useCallback((v:string,projectId:string,versionId:string,expandPanel?:"quality"|"explorer"|"weekly")=>{
+    setPreferredProjectId(projectId);
+    setPreferredVersionId(versionId);
+    setPreferredExpandPanel(expandPanel);
+    setView(v);
+  },[]);
   const handleManageVersions=useCallback((projectId:string)=>{
     setPreferredProjectId(projectId);
     setPreferredSubTab("versions");
@@ -6105,7 +6134,7 @@ function AppShell(){
   // intent so navigating away and back (e.g. via the nav bar, not another
   // quick-link) lands on each workspace's normal default tab instead of
   // getting permanently "stuck" on whatever a prior quick-link requested.
-  const handleNavClick=useCallback((v:string)=>{
+  const handleNavClick=useCallback((v:string,expandPanel?:"quality"|"explorer"|"weekly")=>{
     setPreferredSubTab(undefined);
     setPreferredVersionId(undefined);
     setPreferredRiskKey(undefined);
@@ -6113,6 +6142,7 @@ function AppShell(){
     setPreferredActivityFilters(undefined);
     setPreferredFloatFilter(undefined);
     setPreferredAssessmentFilter(undefined);
+    setPreferredExpandPanel(expandPanel);
     setView(v);
   },[]);
   const [M,setM]=useState<any>(null);
@@ -6323,7 +6353,7 @@ function AppShell(){
   },[pendingImportMode,handleLoad,handleAdd]);
   const handleReset=useCallback(()=>{
     // Only clears the current view — saved projects survive a page refresh
-    setFiles([]);setSelectedIds([]);setM(null);setView("portfolio");
+    setFiles([]);setSelectedIds([]);setM(null);setView("commandCenter");
     setDataDate(new Date().toISOString().slice(0,10));
   },[]);
 
@@ -6503,8 +6533,10 @@ function AppShell(){
         onDeleteProject={handleDeleteProject}
       />
 
-      {/* Data date banner — shown when not today */}
-      {dataDate!==new Date().toISOString().slice(0,10)&&(
+      {/* Data date banner — shown when not today. Never on Command Center:
+          this is the same legacy, session-only context hidden in Header
+          above, for the same reason (ScheduleIQ 2.0 §4). */}
+      {view!=="commandCenter"&&view!=="timeMachine"&&dataDate!==new Date().toISOString().slice(0,10)&&(
         <div style={{background:dataDate>new Date().toISOString().slice(0,10)?"rgba(212,168,67,0.1)":"rgba(167,139,250,0.1)",borderBottom:`1px solid ${dataDate>new Date().toISOString().slice(0,10)?C.gold:C.purple}`,padding:"8px 22px",display:"flex",alignItems:"center",gap:12,fontSize:13}}>
           <span style={{fontSize:16}}>{dataDate>new Date().toISOString().slice(0,10)?"📅":"🕐"}</span>
           <span style={{color:dataDate>new Date().toISOString().slice(0,10)?C.gold:C.purple,fontWeight:600}}>
@@ -6512,7 +6544,7 @@ function AppShell(){
               ?`Forward-looking analysis — all metrics projected as of ${new Date(dataDate+"T12:00:00").toLocaleDateString("en-US",{month:"long",day:"numeric",year:"numeric"})}`
               :`Historical analysis — metrics as of ${new Date(dataDate+"T12:00:00").toLocaleDateString("en-US",{month:"long",day:"numeric",year:"numeric"})}`}
           </span>
-          <span style={{color:C.muted2,fontSize:12}}>Completed work locked · In-progress projects from DD · Not-started constrained to DD · CPM float recalculated</span>
+          <span style={{color:C.muted2,fontSize:12}}>Completed work locked · In-progress projects from DD · Not-started constrained to DD · CPM float recalculated · <strong>session-only — does not change any schedule's stored Data Date</strong></span>
           <button onClick={()=>setDataDate(new Date().toISOString().slice(0,10))} style={{marginLeft:"auto",background:"transparent",border:`1px solid ${C.border}`,color:C.muted2,borderRadius:6,padding:"3px 10px",cursor:"pointer",fontSize:11,fontFamily:"inherit"}}>Reset to Today</button>
         </div>
       )}
@@ -6536,8 +6568,12 @@ function AppShell(){
       )}
 
       <div style={{display:'flex',alignItems:'flex-start'}}>
-        {/* Left phase sidebar — only shown when a file is loaded */}
-        {M&&(()=>{
+        <Sidebar view={view} onNavigate={handleNavClick}/>
+
+        {/* Left phase sidebar — only shown when a file is loaded, and never
+            on the Command Center (ScheduleIQ 2.0 §6 — that space goes to
+            the executive KPIs/module cards instead on that one view). */}
+        {M&&view!=="commandCenter"&&view!=="timeMachine"&&(()=>{
           const counts=Object.fromEntries(
             PHASE_CATS.map(p=>[p.id, adjustedActivities.filter((a:any)=>p.test(a)).length])
           );
@@ -6569,13 +6605,22 @@ function AppShell(){
               <div style={{fontSize:11,color:C.muted2,marginTop:8}}>The file was uploaded ({allActivities.length.toLocaleString()} activities loaded) but the analytics engine returned an error. Please send this message to support.</div>
             </div>
           )}
-          {!M&&!metricsLoading&&!metricsError&&<HomeUploadPanel onLoad={handleLoad} onSelectFiles={handleSelectFilesToLoad}/>}
+          {/* ScheduleIQ 2.0 §1: the legacy upload-onboarding screen must
+              never render above Command Center — Command Center is the
+              primary landing content and has its own, dedicated import
+              path (the Command Center's own panels link into Field
+              Dashboard, which has its own upload flow; the existing
+              "+ Add Files" control in the header above still works
+              exactly as before for the legacy/demo workflow). */}
+          {!M&&!metricsLoading&&!metricsError&&view!=="commandCenter"&&view!=="timeMachine"&&<HomeUploadPanel onLoad={handleLoad} onSelectFiles={handleSelectFilesToLoad}/>}
+          {view==="commandCenter"                  &&<CommandCenter onNavigate={handleCommandCenterNavigate}/>}
+          {view==="timeMachine"                    &&<TimeMachine/>}
           {view==="dashboard"                      &&<Dashboard initialProjectId={preferredProjectId} initialVersionId={preferredVersionId}
             onOpenFloatAnalysis={handleDashboardOpenFloatAnalysis} onOpenActivityAnalysis={handleDashboardOpenActivityAnalysis}
             onOpenUpdateAnalysis={handleDashboardOpenUpdateAnalysis} onOpenRiskMilestones={handleDashboardOpenRiskMilestones}
             onOpenProjectControls={handleDashboardOpenProjectControls} onOpenBaselineProgress={handleDashboardOpenBaselineProgress}
             onOpenIntelligence={handleDashboardOpenIntelligence}/>}
-          {view==="fieldDashboard"                 &&<FieldDashboard initialProjectId={preferredProjectId} initialVersionId={preferredVersionId} onOpenIssueRegister={handleOpenIssueRegister} onOpenVarianceIntelligence={handleOpenVarianceIntelligence} onOpenFloatAnalysis={handleDashboardOpenFloatAnalysis}/>}
+          {view==="fieldDashboard"                 &&<FieldDashboard initialProjectId={preferredProjectId} initialVersionId={preferredVersionId} initialExpandPanel={preferredExpandPanel} onOpenIssueRegister={handleOpenIssueRegister} onOpenVarianceIntelligence={handleOpenVarianceIntelligence} onOpenFloatAnalysis={handleDashboardOpenFloatAnalysis}/>}
           {M&&!metricsLoading&&view==="portfolio"  &&<PortfolioView M={M} files={files} selectedIds={selectedIds} allActivities={phasedActivities} onGoToFilter={handleGoToFilter} onGoToProject={handleGoToProject}/>}
           {M&&!metricsLoading&&view==="scurve"     &&<SCurveView M={M} allActivities={phasedActivities} files={files} selectedIds={selectedIds}/>}
           {M&&!metricsLoading&&view==="gantt"      &&<GanttView allActivities={phasedActivities} dataDate={dataDate} onGoToActivity={()=>setView("critical")}/>}

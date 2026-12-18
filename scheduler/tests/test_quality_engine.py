@@ -2,7 +2,7 @@ from datetime import date
 
 from django.test import SimpleTestCase
 
-from scheduler.quality_engine import assess_quality
+from scheduler.quality_engine import assess_quality, _CHECK_WEIGHTS
 from scheduler.status_engine import ThresholdValues
 from .fixtures import make_activity
 
@@ -180,3 +180,206 @@ class OverallScoreTests(SimpleTestCase):
         ]
         result = assess_quality(acts, DD)
         self.assertGreaterEqual(result['overall_score'], 0.0)
+
+
+# ─── ScheduleIQ 2.0 Phase 1 additions ──────────────────────────────────────
+
+class WbsIntegrityTests(SimpleTestCase):
+    def test_missing_wbs_flagged(self):
+        acts = [make_activity('A1', wbs=''), make_activity('A2', wbs='General')]
+        result = assess_quality(acts, DD)
+        check = result['checks']['wbs_integrity']
+        self.assertTrue(check['flag'])
+        self.assertEqual(check['count'], 1)
+        self.assertIn('A1', check['activity_ids'])
+
+    def test_fully_assigned_wbs_not_flagged(self):
+        acts = [make_activity('A1'), make_activity('A2')]
+        result = assess_quality(acts, DD)
+        self.assertFalse(result['checks']['wbs_integrity']['flag'])
+
+
+class CalendarIntegrityTests(SimpleTestCase):
+    def test_missing_calendar_flagged(self):
+        acts = [
+            make_activity('A1', calendarId='', calendarName=''),
+            make_activity('A2', calendarId='CAL1', calendarName='5 Day Workweek'),
+        ]
+        result = assess_quality(acts, DD)
+        check = result['checks']['calendar_integrity']
+        self.assertTrue(check['flag'])
+        self.assertEqual(check['count'], 1)
+        self.assertIn('A1', check['activity_ids'])
+
+    def test_milestones_excluded_from_calendar_check(self):
+        acts = [make_activity('M1', is_milestone=True, calendarId='', calendarName='')]
+        result = assess_quality(acts, DD)
+        self.assertFalse(result['checks']['calendar_integrity']['flag'])
+
+
+class LongestPathProvenanceTests(SimpleTestCase):
+    def test_verified_yes_no_not_flagged(self):
+        acts = [
+            make_activity('A1', onLongestPathVerified=True, onLongestPath=True),
+            make_activity('A2', onLongestPathVerified=True, onLongestPath=False),
+        ]
+        result = assess_quality(acts, DD)
+        check = result['checks']['longest_path_provenance']
+        self.assertFalse(check['flag'])
+        self.assertEqual(check['verified_count'], 2)
+
+    def test_legacy_import_with_no_verification_key_is_unknown_legacy_not_unavailable(self):
+        acts = [make_activity('A1'), make_activity('A2')]  # no onLongestPathVerified key at all
+        result = assess_quality(acts, DD)
+        check = result['checks']['longest_path_provenance']
+        self.assertTrue(check['flag'])
+        self.assertEqual(check['unknown_legacy_count'], 2)
+        self.assertEqual(check['unavailable_count'], 0)
+        self.assertEqual(check['severity'], 'YELLOW')
+
+    def test_source_file_without_the_flag_counted_as_unavailable(self):
+        acts = [make_activity('A1', onLongestPathVerified=False)]
+        result = assess_quality(acts, DD)
+        check = result['checks']['longest_path_provenance']
+        self.assertEqual(check['unavailable_count'], 1)
+        self.assertEqual(check['unknown_legacy_count'], 0)
+
+    def test_never_rises_above_yellow(self):
+        acts = [make_activity('A1'), make_activity('A2')]
+        result = assess_quality(acts, DD)
+        self.assertIn(result['checks']['longest_path_provenance']['severity'], ('OK', 'YELLOW'))
+
+    def test_empty_schedule_does_not_falsely_report_one_unavailable_activity(self):
+        result = assess_quality([], DD)
+        check = result['checks']['longest_path_provenance']
+        self.assertFalse(check['flag'])
+        self.assertEqual(check['unavailable_count'], 0)
+        self.assertEqual(check['unknown_legacy_count'], 0)
+
+
+class RelationshipIntegrityTests(SimpleTestCase):
+    def test_dangling_predecessor_reference_flagged(self):
+        acts = [make_activity('A1', predecessors=[{'actId': 'GHOST', 'relType': 'FS', 'lagDays': 0}])]
+        result = assess_quality(acts, DD)
+        check = result['checks']['relationship_integrity']
+        self.assertTrue(check['flag'])
+        self.assertEqual(check['count'], 1)
+        self.assertIn('A1', check['activity_ids'])
+
+    def test_resolved_relationship_not_flagged(self):
+        acts = [
+            make_activity('A1', successors=[{'actId': 'A2', 'relType': 'FS', 'lagDays': 0}]),
+            make_activity('A2', predecessors=[{'actId': 'A1', 'relType': 'FS', 'lagDays': 0}]),
+        ]
+        result = assess_quality(acts, DD)
+        self.assertFalse(result['checks']['relationship_integrity']['flag'])
+
+
+class CriticalPathDiscontinuitiesPlaceholderTests(SimpleTestCase):
+    def test_deferred_check_reported_but_not_implemented(self):
+        acts = [make_activity('A1')]
+        result = assess_quality(acts, DD)
+        self.assertFalse(result['checks']['critical_path_discontinuities']['implemented'])
+        matches = [f for f in result['findings'] if f['check'] == 'Critical Path Discontinuities']
+        self.assertEqual(len(matches), 1)
+        self.assertTrue(matches[0]['notImplemented'])
+
+    def test_empty_schedule_has_no_deferred_check_finding(self):
+        result = assess_quality([], DD)
+        self.assertEqual(result['findings'], [])
+
+
+class NewChecksExcludedFromScoreWeightsTests(SimpleTestCase):
+    """The existing overall_score formula is left exactly as it was — the
+    four Phase 1 checks (plus the deferred placeholder) are new findings
+    on the dashboard, not yet a change to a score every existing caller
+    already reads."""
+    def test_new_checks_not_in_score_weights(self):
+        for key in ('wbs_integrity', 'calendar_integrity', 'longest_path_provenance',
+                    'relationship_integrity', 'critical_path_discontinuities'):
+            self.assertNotIn(key, _CHECK_WEIGHTS)
+
+
+class EvidenceIdsOnExistingChecksTests(SimpleTestCase):
+    """New in this increment: existing checks now also return affected
+    activity IDs, not just counts/percentages — needed for the Schedule
+    Quality Gate dashboard's 'affected activities' column."""
+    def test_open_ends_reports_affected_ids(self):
+        acts = [make_activity('A1', predecessors=[], successors=[])]
+        result = assess_quality(acts, DD)
+        oe = result['checks']['open_ends']
+        self.assertIn('A1', oe['no_predecessor_ids'])
+        self.assertIn('A1', oe['no_successor_ids'])
+
+    def test_negative_float_reports_affected_ids(self):
+        acts = [make_activity('A1', total_float=-5.0)]
+        result = assess_quality(acts, DD)
+        self.assertIn('A1', result['checks']['negative_float']['activity_ids'])
+
+    def test_hard_constraint_reports_affected_ids(self):
+        acts = [make_activity('A1', constraintType='CS_MANDSTART')]
+        result = assess_quality(acts, DD)
+        self.assertIn('A1', result['checks']['constraints']['hard_constrained_ids'])
+
+
+class ActIdNamespaceRegressionTests(SimpleTestCase):
+    """Real P6/MSP imports record each predecessor/successor's `actId` as
+    the raw internal id (P6 task_id, or MSP's `{proj}-{uid}`), which is a
+    DIFFERENT string from the human-readable Activity Code. Every fixture
+    above sets code == id, which would hide a check that accidentally
+    keys its lookup by Code instead of id — these tests use code != id
+    deliberately, to prove circular_logic, out_of_sequence, and
+    relationship_integrity actually resolve relationships correctly on
+    real-shaped data, not just on fixtures where the distinction never
+    mattered. (Caught live against a real P6 schedule, where circular_logic
+    and out_of_sequence had both been silently inert in production.)"""
+
+    def _act_with_distinct_code_and_id(self, raw_id, code, **extra):
+        a = make_activity(code, **extra)
+        a['id'] = raw_id
+        a['code'] = code
+        return a
+
+    def test_circular_logic_detected_when_actid_is_the_raw_id_not_the_code(self):
+        acts = [
+            self._act_with_distinct_code_and_id('100', 'A1010', predecessors=[{'actId': '200', 'relType': 'FS', 'lagDays': 0}]),
+            self._act_with_distinct_code_and_id('200', 'A1020', predecessors=[{'actId': '100', 'relType': 'FS', 'lagDays': 0}]),
+        ]
+        result = assess_quality(acts, DD)
+        self.assertGreater(result['circular_logic_count'], 0)
+
+    def test_circular_logic_not_falsely_detected_on_a_normal_chain_with_distinct_ids(self):
+        acts = [
+            self._act_with_distinct_code_and_id('100', 'A1010', successors=[{'actId': '200', 'relType': 'FS', 'lagDays': 0}]),
+            self._act_with_distinct_code_and_id('200', 'A1020', predecessors=[{'actId': '100', 'relType': 'FS', 'lagDays': 0}]),
+        ]
+        result = assess_quality(acts, DD)
+        self.assertEqual(result['circular_logic_count'], 0)
+
+    def test_out_of_sequence_detected_when_actid_is_the_raw_id_not_the_code(self):
+        acts = [
+            self._act_with_distinct_code_and_id('100', 'A1010', pct_complete=0.0),  # predecessor, not yet complete
+            self._act_with_distinct_code_and_id(
+                '200', 'A1020', predecessors=[{'actId': '100', 'relType': 'FS', 'lagDays': 0}], start='2026-05-01',
+            ),  # successor already started
+        ]
+        result = assess_quality(acts, DD)
+        self.assertGreater(result['checks']['out_of_sequence']['count'], 0)
+        self.assertIn('A1020', result['checks']['out_of_sequence']['activity_ids'])
+
+    def test_dangling_relationship_resolved_correctly_when_actid_is_the_raw_id(self):
+        acts = [
+            self._act_with_distinct_code_and_id('100', 'A1010', successors=[{'actId': '200', 'relType': 'FS', 'lagDays': 0}]),
+            self._act_with_distinct_code_and_id('200', 'A1020', predecessors=[{'actId': '100', 'relType': 'FS', 'lagDays': 0}]),
+        ]
+        result = assess_quality(acts, DD)
+        self.assertFalse(result['checks']['relationship_integrity']['flag'])
+
+    def test_dangling_relationship_still_detected_when_actid_is_the_raw_id(self):
+        acts = [
+            self._act_with_distinct_code_and_id('100', 'A1010', predecessors=[{'actId': 'GHOST-999', 'relType': 'FS', 'lagDays': 0}]),
+        ]
+        result = assess_quality(acts, DD)
+        check = result['checks']['relationship_integrity']
+        self.assertTrue(check['flag'])
+        self.assertIn('A1010', check['activity_ids'])  # display uses the human-readable Code

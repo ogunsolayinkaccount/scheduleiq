@@ -11,6 +11,7 @@ import {
 } from "./weeklyFieldReportFormat";
 import { useAuth, hasAtLeastRole } from "./AuthContext";
 import ScheduleExplorer from "./ScheduleExplorer";
+import ScheduleQualityGate from "./ScheduleQualityGate";
 
 const C = {
   bg: "#f5f2ec", panel: "#ede9df", card: "#ffffff", card2: "#f0ece4",
@@ -48,7 +49,7 @@ function fmtVarDays(days: number | null | undefined): string {
   return `${sign}${days}d`;
 }
 
-function useProjectsAndVersions(initialProjectId?: string, initialVersionId?: string) {
+export function useProjectsAndVersions(initialProjectId?: string, initialVersionId?: string) {
   const [projects, setProjects] = useState<any[]>([]);
   const projectsTick = useProjectsChangedTick();
   const [projectId, setProjectId] = useState(initialProjectId || "");
@@ -955,11 +956,11 @@ function ForecastAccuracyChart({ reports }: { reports: any[] }) {
   );
 }
 
-function WeeklyFieldReportPanel({ projectId, versions, reports, loading, error, onChanged, financials, manpower, scheduleHealth, canEdit, onOpenIssueRegister }: {
+function WeeklyFieldReportPanel({ projectId, versions, reports, loading, error, onChanged, financials, manpower, scheduleHealth, canEdit, onOpenIssueRegister, initialExpanded }: {
   projectId: string; versions: any[]; reports: any[]; loading: boolean; error: string | null; onChanged: () => void;
-  financials: any; manpower: any; scheduleHealth: any; canEdit: boolean; onOpenIssueRegister?: () => void;
+  financials: any; manpower: any; scheduleHealth: any; canEdit: boolean; onOpenIssueRegister?: () => void; initialExpanded?: boolean;
 }) {
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(!!initialExpanded);
   const [selectedId, setSelectedId] = useState("");
   const [formMode, setFormMode] = useState<"none" | "create" | "edit" | "import">("none");
 
@@ -1076,8 +1077,28 @@ function WeeklyFieldReportPanel({ projectId, versions, reports, loading, error, 
   );
 }
 
-function ScheduleExplorerPanel({ projectId, versionId, versions }: { projectId: string; versionId: string; versions: any[] }) {
-  const [expanded, setExpanded] = useState(false);
+function ScheduleQualityGatePanel({ projectId, versionId, versions, initialExpanded }: { projectId: string; versionId: string; versions: any[]; initialExpanded?: boolean }) {
+  const [expanded, setExpanded] = useState(!!initialExpanded);
+  const toggle = (
+    <button onClick={() => setExpanded(e => !e)} style={{ background: "transparent", border: "none", color: C.accent, cursor: "pointer", fontSize: 12, fontWeight: 700, fontFamily: "inherit", display: "flex", alignItems: "center", gap: 5 }}>
+      {expanded ? "Collapse ▲" : "Expand ▼"}
+    </button>
+  );
+  return (
+    <Panel title="Schedule Quality Gate" action={toggle}>
+      {!expanded ? (
+        <div style={{ fontSize: 12, color: C.muted }}>
+          DCMA-style schedule quality checks (logic, float, constraints, durations, calendars, WBS, relationship integrity) — expand to review findings and corrective-action recommendations.
+        </div>
+      ) : (
+        <ScheduleQualityGate projectId={projectId} versionId={versionId} versions={versions} />
+      )}
+    </Panel>
+  );
+}
+
+function ScheduleExplorerPanel({ projectId, versionId, versions, initialExpanded }: { projectId: string; versionId: string; versions: any[]; initialExpanded?: boolean }) {
+  const [expanded, setExpanded] = useState(!!initialExpanded);
   const toggle = (
     <button onClick={() => setExpanded(e => !e)} style={{ background: "transparent", border: "none", color: C.accent, cursor: "pointer", fontSize: 12, fontWeight: 700, fontFamily: "inherit", display: "flex", alignItems: "center", gap: 5 }}>
       {expanded ? "Collapse ▲" : "Expand ▼"}
@@ -1098,8 +1119,12 @@ function ScheduleExplorerPanel({ projectId, versionId, versions }: { projectId: 
 
 // ─── root ───────────────────────────────────────────────────────────────
 
-export default function FieldDashboard({ initialProjectId, initialVersionId, onOpenIssueRegister, onOpenVarianceIntelligence, onOpenFloatAnalysis }: {
-  initialProjectId?: string; initialVersionId?: string; onOpenIssueRegister?: (projectId: string, versionId?: string) => void;
+export default function FieldDashboard({ initialProjectId, initialVersionId, initialExpandPanel, onOpenIssueRegister, onOpenVarianceIntelligence, onOpenFloatAnalysis }: {
+  initialProjectId?: string; initialVersionId?: string;
+  // One-shot deep-link hint from the Command Center — which panel to land
+  // already-expanded on, instead of every panel's normal collapsed default.
+  initialExpandPanel?: "quality" | "explorer" | "weekly";
+  onOpenIssueRegister?: (projectId: string, versionId?: string) => void;
   onOpenVarianceIntelligence?: (projectId: string, versionId?: string, assessmentFilter?: string) => void;
   onOpenFloatAnalysis?: (projectId: string, versionId: string, filter?: "negative" | "zero" | "nearCritical") => void;
 } = {}) {
@@ -1152,12 +1177,17 @@ export default function FieldDashboard({ initialProjectId, initialVersionId, onO
           <WeeklyFieldReportPanel key={ctx.projectId} projectId={ctx.projectId} versions={ctx.versions} reports={weekly.reports}
             loading={weekly.loading} error={weekly.error} onChanged={weekly.reload}
             financials={data.financials} manpower={data.manpower} scheduleHealth={data.scheduleHealth}
-            canEdit={canEditWeeklyReports} onOpenIssueRegister={onOpenIssueRegister ? () => onOpenIssueRegister(ctx.projectId, ctx.versionId) : undefined} />
+            canEdit={canEditWeeklyReports} onOpenIssueRegister={onOpenIssueRegister ? () => onOpenIssueRegister(ctx.projectId, ctx.versionId) : undefined}
+            initialExpanded={initialExpandPanel === "weekly"} />
 
           <VarianceCompletionPanel vi={vi.data} loading={vi.loading} error={vi.error} projectId={ctx.projectId} versionId={ctx.versionId}
             onOpenVarianceIntelligence={onOpenVarianceIntelligence} onOpenFloatAnalysis={onOpenFloatAnalysis} />
 
-          <ScheduleExplorerPanel key={`explorer-${ctx.projectId}-${ctx.versionId}`} projectId={ctx.projectId} versionId={ctx.versionId} versions={ctx.versions} />
+          <ScheduleQualityGatePanel key={`quality-${ctx.projectId}-${ctx.versionId}`} projectId={ctx.projectId} versionId={ctx.versionId} versions={ctx.versions}
+            initialExpanded={initialExpandPanel === "quality"} />
+
+          <ScheduleExplorerPanel key={`explorer-${ctx.projectId}-${ctx.versionId}`} projectId={ctx.projectId} versionId={ctx.versionId} versions={ctx.versions}
+            initialExpanded={initialExpandPanel === "explorer"} />
 
           <ContractualMilestoneTracker projectId={ctx.projectId} panel={data.contractualMilestones}
             warningThresholdDays={warningThresholdDays} onThresholdChange={setWarningThresholdDays} onChanged={reload} />

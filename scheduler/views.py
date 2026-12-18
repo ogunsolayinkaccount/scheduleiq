@@ -476,6 +476,205 @@ def quality(request):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# GET /api/projects/<pk>/schedule-quality-gate/
+#
+# ScheduleIQ 2.0 Phase 1 — Schedule Quality Gate. Project-scoped wrapper
+# around the SAME quality_engine.assess_quality() the generic POST
+# /api/quality/ endpoint above already runs — resolves the project's
+# current schedule version and its Administrator-editable ThresholdProfile
+# exactly like /api/classification/ already does, so this never
+# reintroduces a second, drifting copy of either the checks or the
+# threshold-lookup. Read-only: never modifies the imported schedule.
+# ─────────────────────────────────────────────────────────────────────────────
+
+@require_role('VIEWER')
+@require_http_methods(['GET'])
+def project_schedule_quality_gate(request, pk):
+    from .models import Project, ThresholdProfile
+
+    try:
+        project = Project.objects.get(pk=pk)
+    except Exception:
+        return error_response('Project not found', status=404)
+
+    current, _previous, _baseline = _resolve_previous_and_current(project, request)
+    if not current:
+        return error_response('No schedule version available for this project', status=404)
+    current_dd = _effective_data_date(current)
+    if current_dd is None:
+        return error_response(
+            'No Data Date available for this schedule version — Schedule Quality Gate requires a Data Date.',
+            status=409,
+        )
+
+    profile = None
+    try:
+        profile = ThresholdProfile.get_or_create_default()
+        thresholds = ThresholdValues.from_model(profile)
+    except Exception:
+        thresholds = ThresholdValues()
+
+    result = assess_quality(current.activities_json, current_dd, thresholds)
+    return JsonResponse({
+        'projectId': str(project.id), 'available': True,
+        'currentVersionId': str(current.id),
+        'currentVersionLabel': current.version_label or current.original_filename,
+        'currentDataDate': current_dd.isoformat(),
+        'thresholdProfileId': str(profile.id) if profile else None,
+        'thresholdProfileName': profile.name if profile else None,
+        **result,
+    })
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# GET /api/projects/<pk>/time-machine/summary/
+#
+# ScheduleIQ 2.0 Phase 2 — Project Time Machine, first increment. An
+# executive-summary wrapper around update_intelligence.build_update_
+# intelligence() — the SAME engine Update Analysis already runs — called
+# directly with two explicit, caller-chosen version ids (never auto-
+# resolved to current/previous; the caller always says exactly which two
+# versions to compare, and an invalid id is a 404, never a silent
+# substitution). Nothing here recomputes a movement, float, or criticality
+# value a prior phase already computed. Read-only: never modifies the
+# imported schedule, never creates or changes a baseline designation.
+# ─────────────────────────────────────────────────────────────────────────────
+
+@require_role('VIEWER')
+@require_http_methods(['GET'])
+def project_time_machine_summary(request, pk):
+    from .models import MilestoneDefinition, Project, ScheduleUpload
+
+    try:
+        project = Project.objects.get(pk=pk)
+    except Exception:
+        return error_response('Project not found', status=404)
+
+    reference_id = request.GET.get('referenceVersion')
+    comparison_id = request.GET.get('comparisonVersion')
+    if not reference_id or not comparison_id:
+        return error_response('referenceVersion and comparisonVersion are both required.', status=400)
+    if reference_id == comparison_id:
+        return error_response('referenceVersion and comparisonVersion must be different versions.', status=400)
+
+    # Scoped to project.schedule_versions by construction — a version id
+    # from another project simply will not match and 404s, exactly like
+    # every other project-scoped version lookup in this codebase. This is
+    # the only authorization check a cross-project comparison needs.
+    reference = ScheduleUpload.objects.filter(pk=reference_id, project=project, is_deleted=False).first()
+    comparison = ScheduleUpload.objects.filter(pk=comparison_id, project=project, is_deleted=False).first()
+    if not reference:
+        return error_response('referenceVersion was not found for this project.', status=404)
+    if not comparison:
+        return error_response('comparisonVersion was not found for this project.', status=404)
+
+    reference_dd = _effective_data_date(reference)
+    comparison_dd = _effective_data_date(comparison)
+    calendars = _calendars_for(reference, comparison)
+
+    # The project's own designated contractual completion milestone (a
+    # human decision, same register the Field Dashboard's Contractual
+    # Milestone Tracker already uses) — the ONLY tier project completion
+    # movement below ever calls "Verified". Never derived from CPM/
+    # driving-path/criticality. See update_intelligence.
+    # compute_project_completion_movement's own docstring for the full
+    # fallback hierarchy.
+    completion_milestone = MilestoneDefinition.objects.filter(
+        project=project, milestone_category='CONTRACTUAL_COMPLETION',
+    ).first()
+    contractual_completion_activity_id = completion_milestone.activity_id if completion_milestone else None
+
+    try:
+        result = update_intelligence.build_update_intelligence(
+            reference.activities_json, comparison.activities_json,
+            reference_dd, comparison_dd, calendars=calendars,
+            contractual_completion_activity_id=contractual_completion_activity_id,
+        )
+    except Exception as exc:
+        import traceback
+        return error_response(f'Comparison failed: {exc} | {traceback.format_exc()[-600:]}', status=500)
+
+    counts = result['movementCounts']
+    cp = result['criticalPathMovement']
+    lp = result['longestPathTransitions']
+    completion = result['projectCompletionMovement']
+    float_result = result['floatMovement']
+    logic_result = result['logicChanges']
+    ms_rows = result['milestoneMovement']['rows']
+    milestones_delayed = [r for r in ms_rows if r['classification'] == 'SLIPPED']
+    milestones_accelerated = [r for r in ms_rows if r['classification'] == 'IMPROVED']
+
+    # Honest, never-invented data-quality/coverage warnings — only emitted
+    # when a real gap exists, never a generic disclaimer.
+    warnings = []
+    if not calendars:
+        warnings.append("No detailed calendar data is stored for either version — all date movement below is in calendar days only; working-day figures are unavailable.")
+    unmatched = counts['new'] + counts['removed']
+    if unmatched:
+        warnings.append(f"{unmatched} activities could not be matched between versions ({counts['new']} added, {counts['removed']} removed) — see the Activity Explorer for the full list.")
+    if reference_dd is None or comparison_dd is None:
+        warnings.append('One or both versions have no resolvable Data Date — milestone/activity movement figures that depend on it may be Unavailable.')
+    if lp['unknownCoverageTransitionsCount']:
+        warnings.append(
+            f"{lp['unknownCoverageTransitionsCount']} matched activities have incomplete Longest Path verification coverage "
+            f"(unavailable or legacy on at least one side) — excluded from the verified Longest Path transition counts, never guessed."
+        )
+    if lp['previousCoverage']['verifiedCount'] == 0 or lp['currentCoverage']['verifiedCount'] == 0:
+        warnings.append('Verified Longest Path coverage is zero for at least one version — Longest Path transition counts below are necessarily all zero, not a confirmed absence of change.')
+
+    return JsonResponse({
+        'projectId': str(project.id), 'available': True,
+        'reference': {
+            'versionId': str(reference.id),
+            'versionLabel': reference.version_label or reference.original_filename,
+            'dataDate': reference_dd.isoformat() if reference_dd else None,
+        },
+        'comparison': {
+            'versionId': str(comparison.id),
+            'versionLabel': comparison.version_label or comparison.original_filename,
+            'dataDate': comparison_dd.isoformat() if comparison_dd else None,
+        },
+        'periodDays': result.get('periodDays'),
+        # ── Project completion movement — its OWN measure, independent of
+        # criticality and Longest Path (see compute_project_completion_
+        # movement). method/methodologyNote always say exactly which tier
+        # produced this number (or why none could) — never a silent
+        # driving-path substitution.
+        'projectCompletionMovement': completion,
+        # ── Criticality transitions — Total-Float-based ONLY, explicitly
+        # labeled. Never the verified Longest Path signal.
+        'criticalityBasis': cp.get('criticalityBasis'),
+        'criticalPathMethodologyNote': cp.get('methodologyNote'),
+        'activitiesAdded': counts['new'], 'activitiesRemoved': counts['removed'],
+        'activitiesNewlyCritical': cp.get('becameCriticalCount'), 'activitiesNoLongerCritical': cp.get('leftCriticalPathCount'),
+        # ── Verified Longest Path transitions — a SEPARATE measure, never
+        # derived from Total Float, never counting an unknown-to-known
+        # coverage change as a verified membership change.
+        'longestPathTransitions': {
+            'methodologyNote': lp['methodologyNote'],
+            'previousCoverage': lp['previousCoverage'], 'currentCoverage': lp['currentCoverage'],
+            'becameOnLongestPathCount': lp['becameOnLongestPathCount'], 'leftLongestPathCount': lp['leftLongestPathCount'],
+            'stayedOnLongestPathCount': lp['stayedOnLongestPathCount'],
+            'unknownCoverageTransitionsCount': lp['unknownCoverageTransitionsCount'],
+        },
+        'milestonesDelayedCount': len(milestones_delayed), 'milestonesAcceleratedCount': len(milestones_accelerated),
+        'milestonesDelayed': milestones_delayed[:20], 'milestonesAccelerated': milestones_accelerated[:20],
+        'floatMovement': {
+            'improvedCount': float_result['improvedCount'], 'deterioratedCount': float_result['deterioratedCount'],
+            'newlyNegativeFloatCount': float_result['newlyNegativeFloatCount'],
+            'recoveredFromNegativeFloatCount': float_result['recoveredFromNegativeFloatCount'],
+        },
+        'relationshipChanges': {
+            'addedCount': logic_result['addedCount'], 'removedCount': logic_result['removedCount'], 'changedCount': logic_result['changedCount'],
+        },
+        'constraintChangeCount': len(result.get('constraintChanges') or []),
+        'warnings': warnings,
+        'narrative': result.get('narrative'),
+        'engineVersion': result.get('engineVersion'),
+    })
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # GET /api/threshold-profiles/
 # POST /api/threshold-profiles/
 # ─────────────────────────────────────────────────────────────────────────────

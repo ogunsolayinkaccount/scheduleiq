@@ -107,6 +107,8 @@ EXPECTED_ROLES = {
     'project_float_analysis': {'default': V},
     'project_schedule_explorer_activities': {'default': V},
     'project_schedule_explorer_export': {'default': V},
+    'project_schedule_quality_gate': {'default': V},
+    'project_time_machine_summary': {'default': V},
     'project_variance_intelligence': {'default': V},
     'project_dashboard_summary': {'default': V},
     'project_float_trend': {'default': V},
