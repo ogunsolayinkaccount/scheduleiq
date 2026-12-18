@@ -95,9 +95,16 @@ def _num(v) -> Optional[float]:
         return None
 
 
-# Canonical rule, centralized (this file's own copy already matched it -
-# behavior unchanged, now a single source of truth instead of a duplicate).
-from .activity_analysis import is_activity_complete as _is_complete
+# Canonical rules, centralized (this file's own copies already matched
+# them - behavior unchanged, now a single source of truth instead of a
+# duplicate). classify_longest_path_status/classify_total_float_criticality
+# are the ScheduleIQ 2.0 Phase 2 Analytical Integrity Correction's two
+# independent classifiers — see their own docstrings in activity_analysis.py.
+from .activity_analysis import (
+    is_activity_complete as _is_complete,
+    classify_longest_path_status,
+    classify_total_float_criticality,
+)
 
 
 def _activity_status(a: dict) -> str:
@@ -108,16 +115,31 @@ def _activity_status(a: dict) -> str:
     return 'NOT_STARTED'
 
 
-def _on_driving_path(a: dict) -> Optional[bool]:
-    """Prefers P6's own imported driving_path_flag (onLongestPath) when the
-    source actually carries it; falls back to the established isCritical
-    (totalFloat<=0) convention otherwise. Returns None only when neither
-    signal is determinable (no totalFloat at all)."""
-    if 'onLongestPath' in a:
-        return bool(a.get('onLongestPath'))
-    if a.get('isCritical') is not None:
-        return bool(a.get('isCritical'))
-    tf = _num(a.get('totalFloat'))
+# ScheduleIQ 2.0 Phase 2 Analytical Integrity Correction — _on_driving_path
+# (removed) used to check `'onLongestPath' in a`, which is true for
+# EVERY activity regardless of whether the flag was ever verified (every
+# parser always sets the key, defaulting to False) — so it silently
+# treated an unverified/legacy "False" as a confirmed "not on the longest
+# path", and its isCritical/Total-Float fallback below that line could
+# never actually run. Criticality and verified Longest Path membership
+# are now two always-separate signals, never merged into one function:
+#   _total_float_critical()         — Total-Float-based criticality ONLY,
+#                                      explicitly labeled as such, always
+#                                      available when Total Float is.
+#   classify_longest_path_status()  — verified YES/NO/UNAVAILABLE/
+#                                      UNKNOWN_LEGACY ONLY (imported from
+#                                      activity_analysis.py above), never
+#                                      derived from Total Float.
+# See compute_criticality_transitions/compute_longest_path_transitions
+# below — the two replacements for what compute_critical_path_movement
+# used to conflate.
+
+def _total_float_critical(tf: Optional[float]) -> Optional[bool]:
+    """Total-Float-based criticality (Total Float <= 0) for an already-
+    resolved float value (e.g. a movement row's previousTotalFloat/
+    currentTotalFloat) — the single definition every function in this
+    file uses for "critical", explicitly never the verified Longest Path
+    flag. None when the float value itself is unavailable."""
     return (tf <= 0) if tf is not None else None
 
 
@@ -335,9 +357,6 @@ def compute_reliability(commitment: Dict[str, Any]) -> Dict[str, Any]:
 # ── Phase E: Float movement ──────────────────────────────────────────────────
 
 def compute_float_movement(movement_rows: List[Dict[str, Any]], previous_activities: List[dict], current_activities: List[dict]) -> Dict[str, Any]:
-    prev_by_id = {_act_id(a): a for a in previous_activities if _act_id(a)}
-    curr_by_id = {_act_id(a): a for a in current_activities if _act_id(a)}
-
     improved, deteriorated, unchanged = [], [], []
     newly_negative, recovered = [], []
     newly_critical, left_critical = [], []
@@ -360,8 +379,9 @@ def compute_float_movement(movement_rows: List[Dict[str, Any]], previous_activit
             elif c_tf >= 0 and p_tf < 0:
                 recovered.append(entry)
 
-        p, c = prev_by_id[row['activityId']], curr_by_id[row['activityId']]
-        p_crit, c_crit = _on_driving_path(p), _on_driving_path(c)
+        # Total-Float-based criticality ONLY — never the verified Longest
+        # Path flag (see compute_longest_path_transitions for that).
+        p_crit, c_crit = _total_float_critical(p_tf), _total_float_critical(c_tf)
         if p_crit is not None and c_crit is not None:
             if c_crit and not p_crit:
                 newly_critical.append({'activityId': row['activityId'], 'activityName': row['activityName'], 'wbs': row['wbs']})
@@ -559,9 +579,16 @@ def compute_milestone_movement(
 # ── Phase J/K: Critical/Driving path movement ───────────────────────────────
 
 def compute_critical_path_movement(movement_rows: List[Dict[str, Any]], previous_activities: List[dict], current_activities: List[dict]) -> Dict[str, Any]:
-    prev_by_id = {_act_id(a): a for a in previous_activities if _act_id(a)}
-    curr_by_id = {_act_id(a): a for a in current_activities if _act_id(a)}
-
+    """Total-Float-based criticality transitions ONLY (Total Float <= 0 on
+    each side) — the long-standing name/shape of this function is kept
+    for its existing consumers (Update Analysis's Critical/Driving Path
+    Movement section), but as of the ScheduleIQ 2.0 Phase 2 Analytical
+    Integrity Correction it no longer reads the verified Longest Path
+    flag at all (that used to leak in via the now-removed
+    _on_driving_path, which treated an unverified/legacy "False" default
+    as if it were a confirmed non-membership). For VERIFIED Longest Path
+    transitions, see compute_longest_path_transitions below — a
+    deliberately separate function, never merged back into this one."""
     stayed, became, left, slipped, float_deterioration = [], [], [], [], []
     prev_critical_finishes, curr_critical_finishes = [], []
     divergence_candidates = []
@@ -569,8 +596,7 @@ def compute_critical_path_movement(movement_rows: List[Dict[str, Any]], previous
     for row in movement_rows:
         if row['matchStatus'] != 'MATCHED':
             continue
-        p, c = prev_by_id[row['activityId']], curr_by_id[row['activityId']]
-        p_crit, c_crit = _on_driving_path(p), _on_driving_path(c)
+        p_crit, c_crit = _total_float_critical(row['previousTotalFloat']), _total_float_critical(row['currentTotalFloat'])
         if p_crit is None or c_crit is None:
             continue
         entry = {'activityId': row['activityId'], 'activityName': row['activityName'], 'wbs': row['wbs'],
@@ -616,7 +642,8 @@ def compute_critical_path_movement(movement_rows: List[Dict[str, Any]], previous
         }
 
     return {
-        'methodologyNote': 'Critical/Driving Path Trace — based on each version\'s own imported P6 critical/driving-path status (driving_path_flag when available, otherwise Total Float <= 0), not a ScheduleIQ CPM recalculation.',
+        'methodologyNote': 'Critical Path Trace — Total-Float-based criticality (Total Float <= 0) on each version\'s own imported Total Float, not a ScheduleIQ CPM recalculation and NOT the verified Longest Path flag (see longestPathTransitions for that, separately).',
+        'criticalityBasis': 'TOTAL_FLOAT_LTE_ZERO',
         'stayedCritical': stayed, 'stayedCriticalCount': len(stayed),
         'becameCritical': became, 'becameCriticalCount': len(became),
         'leftCriticalPath': left, 'leftCriticalPathCount': len(left),
@@ -625,6 +652,143 @@ def compute_critical_path_movement(movement_rows: List[Dict[str, Any]], previous
         'criticalPathForecastDelayDays': forecast_delay_days,
         'pathDivergence': divergence_point,
     }
+
+
+def _longest_path_coverage(activities: List[dict]) -> Dict[str, Any]:
+    """Per-version verified Longest Path coverage — the same four-state
+    tally the Schedule Explorer already surfaces, computed here from raw
+    activities so callers can see how much of EACH version is actually
+    verified before trusting any transition count below."""
+    counts = {'YES': 0, 'NO': 0, 'UNAVAILABLE': 0, 'UNKNOWN_LEGACY': 0}
+    for a in activities:
+        counts[classify_longest_path_status(a)] += 1
+    total = len(activities)
+    return {
+        'yes': counts['YES'], 'no': counts['NO'], 'unavailable': counts['UNAVAILABLE'], 'unknownLegacy': counts['UNKNOWN_LEGACY'],
+        'total': total, 'verifiedCount': counts['YES'] + counts['NO'],
+        'coveragePct': round((counts['YES'] + counts['NO']) / total * 100, 1) if total else None,
+    }
+
+
+def compute_longest_path_transitions(movement_rows: List[Dict[str, Any]], previous_activities: List[dict], current_activities: List[dict]) -> Dict[str, Any]:
+    """VERIFIED Longest Path membership transitions ONLY — deliberately
+    separate from compute_critical_path_movement's Total-Float-based
+    criticality above. Uses classify_longest_path_status's four states on
+    BOTH sides of a match, and NEVER folds an unknown-to-known or
+    known-to-unknown transition into becameOnLongestPath/leftLongestPath
+    — those land in unknownCoverageTransitions instead, exactly per the
+    Analytical Integrity Correction's explicit rule: an unverified flag
+    (UNAVAILABLE or UNKNOWN_LEGACY on either side) is never treated as a
+    verified NO, and a verification-status change alone is never reported
+    as a verified path-membership change."""
+    prev_by_id = {_act_id(a): a for a in previous_activities if _act_id(a)}
+    curr_by_id = {_act_id(a): a for a in current_activities if _act_id(a)}
+
+    stayed, became, left, unknown_transitions = [], [], [], []
+
+    for row in movement_rows:
+        if row['matchStatus'] != 'MATCHED':
+            continue
+        p = prev_by_id.get(row['activityId'])
+        c = curr_by_id.get(row['activityId'])
+        if p is None or c is None:
+            continue
+        p_status, c_status = classify_longest_path_status(p), classify_longest_path_status(c)
+        entry = {'activityId': row['activityId'], 'activityName': row['activityName'], 'wbs': row['wbs'],
+                  'previousStatus': p_status, 'currentStatus': c_status}
+
+        p_verified = p_status in ('YES', 'NO')
+        c_verified = c_status in ('YES', 'NO')
+        if p_verified and c_verified:
+            if p_status == 'YES' and c_status == 'YES':
+                stayed.append(entry)
+            elif p_status == 'NO' and c_status == 'YES':
+                became.append(entry)
+            elif p_status == 'YES' and c_status == 'NO':
+                left.append(entry)
+            # NO -> NO: stayed-off-path, not reported as a "transition" (no list for it — matches the pre-existing convention of only listing membership changes, not every unchanged match).
+        else:
+            # At least one side is UNAVAILABLE/UNKNOWN_LEGACY — a coverage
+            # gap, never a verified transition either way.
+            unknown_transitions.append(entry)
+
+    return {
+        'methodologyNote': 'Verified Longest Path Trace — ONLY from each version\'s own imported driving_path_flag (onLongestPath) when onLongestPathVerified is True; never derived from Total Float or isCritical, and never inferred when verification is unavailable or the activity predates verification tracking.',
+        'previousCoverage': _longest_path_coverage(previous_activities),
+        'currentCoverage': _longest_path_coverage(current_activities),
+        'stayedOnLongestPath': stayed, 'stayedOnLongestPathCount': len(stayed),
+        'becameOnLongestPath': became, 'becameOnLongestPathCount': len(became),
+        'leftLongestPath': left, 'leftLongestPathCount': len(left),
+        'unknownCoverageTransitions': unknown_transitions, 'unknownCoverageTransitionsCount': len(unknown_transitions),
+    }
+
+
+# ── Project completion movement — a measure deliberately independent of
+# both criticality and Longest Path membership (ScheduleIQ 2.0 Phase 2
+# Analytical Integrity Correction, item 3). Tier 1: a consistently
+# matched, explicitly designated contractual completion milestone — the
+# ONLY tier ever labeled "verified". Tier 2: an explicit, clearly labeled
+# fallback (the latest-finishing milestone common to both versions) —
+# never silently presented as the verified completion date. Tier 3:
+# genuinely Unavailable (None) when neither can be determined — never a
+# driving-path/critical-path proxy, which conflates this measure with
+# criticality/Longest Path. ────────────────────────────────────────────
+
+def compute_project_completion_movement(
+    previous_activities: List[dict], current_activities: List[dict],
+    contractual_completion_activity_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    prev_by_id = {_act_id(a): a for a in previous_activities if _act_id(a)}
+    curr_by_id = {_act_id(a): a for a in current_activities if _act_id(a)}
+
+    if contractual_completion_activity_id:
+        p = prev_by_id.get(contractual_completion_activity_id)
+        c = curr_by_id.get(contractual_completion_activity_id)
+        if p is not None and c is not None:
+            p_finish, c_finish = _current_finish(p), _current_finish(c)
+            if p_finish and c_finish:
+                return {
+                    'method': 'CONTRACTUAL_COMPLETION_MILESTONE',
+                    'methodologyNote': f'Verified — the project\'s designated contractual completion milestone ({contractual_completion_activity_id}) is present in both versions; movement is its own finish date shift.',
+                    'activityId': contractual_completion_activity_id, 'activityName': p.get('name') or c.get('name') or '',
+                    'previousFinish': p_finish.isoformat(), 'currentFinish': c_finish.isoformat(),
+                    'movementDays': (c_finish - p_finish).days,
+                }
+
+    # Tier 2: an explicit, clearly-labeled fallback — the latest-finishing
+    # milestone matched in BOTH versions. Never asserted as "the" project
+    # completion; always labeled as a proxy, never silently substituted
+    # for the contractual milestone above.
+    common_milestone_ids = {
+        aid for aid, a in prev_by_id.items()
+        if a.get('isMilestone') and aid in curr_by_id and curr_by_id[aid].get('isMilestone')
+    }
+    if common_milestone_ids:
+        candidates = []
+        for aid in common_milestone_ids:
+            c_finish = _current_finish(curr_by_id[aid])
+            p_finish = _current_finish(prev_by_id[aid])
+            if c_finish and p_finish:
+                candidates.append((c_finish, aid, p_finish))
+        if candidates:
+            c_finish, aid, p_finish = max(candidates, key=lambda x: x[0])
+            a = curr_by_id[aid]
+            return {
+                'method': 'LATEST_COMMON_MILESTONE_PROXY',
+                'methodologyNote': f'Not verified as the contractual project completion — no contractual completion milestone is designated (or it did not match both versions). This is the latest-finishing milestone common to both versions ({aid} — {a.get("name") or ""}), used only as an explicit, labeled proxy.',
+                'activityId': aid, 'activityName': a.get('name') or '',
+                'previousFinish': p_finish.isoformat(), 'currentFinish': c_finish.isoformat(),
+                'movementDays': (c_finish - p_finish).days,
+            }
+
+    return {
+        'method': 'UNAVAILABLE',
+        'methodologyNote': 'Unavailable — no contractual completion milestone is designated for this project, and no milestone could be matched (by Activity ID) between the two versions to use as a labeled proxy. Never substituted with a driving-path or critical-path endpoint, which would conflate this measure with criticality/Longest Path.',
+        'activityId': None, 'activityName': None,
+        'previousFinish': None, 'currentFinish': None,
+        'movementDays': None,
+    }
+
 
 
 def build_critical_path_shift_summary(cp_result: Dict[str, Any]) -> List[str]:
@@ -810,6 +974,7 @@ def build_update_intelligence(
     previous_data_date: Optional[date], current_data_date: Optional[date],
     baseline_activities: Optional[List[dict]] = None, calendars: Optional[Dict[str, CalendarDefinition]] = None,
     group_by: str = 'discipline', lookahead_weeks: int = 4,
+    contractual_completion_activity_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     movement_rows = build_activity_movement(previous_activities, current_activities, calendars)
     commitment = compute_forecast_commitment(movement_rows, previous_activities, current_activities, previous_data_date, current_data_date)
@@ -820,6 +985,10 @@ def build_update_intelligence(
     duration_result = compute_duration_changes(previous_activities, current_activities)
     milestone_result = compute_milestone_movement(previous_activities, current_activities, current_data_date, baseline_activities, calendars)
     cp_result = compute_critical_path_movement(movement_rows, previous_activities, current_activities)
+    # ScheduleIQ 2.0 Phase 2 Analytical Integrity Correction — two
+    # deliberately separate measures, never folded into cp_result above.
+    lp_transitions = compute_longest_path_transitions(movement_rows, previous_activities, current_activities)
+    completion_movement = compute_project_completion_movement(previous_activities, current_activities, contractual_completion_activity_id)
     cp_summary = build_critical_path_shift_summary(cp_result)
     driver_result = rank_deterioration_drivers(movement_rows, float_result, commitment, group_by)
     narrative = build_update_narrative(movement_rows, reliability, cp_result, milestone_result, driver_result)
@@ -864,6 +1033,8 @@ def build_update_intelligence(
         'durationChanges': duration_result,
         'milestoneMovement': milestone_result,
         'criticalPathMovement': cp_result,
+        'longestPathTransitions': lp_transitions,
+        'projectCompletionMovement': completion_movement,
         'criticalPathShiftSummary': cp_summary,
         'driverAnalysis': driver_result,
         'narrative': narrative,

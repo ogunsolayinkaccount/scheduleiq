@@ -748,8 +748,14 @@ function UpdateIntelligencePanel({ result }: { result: any }) {
         ]}
       />
 
-      {/* 8. Critical / Driving Path Movement */}
-      <UiSectionTitle>Critical / Driving Path Movement</UiSectionTitle>
+      {/* 8. Critical Path Movement — Total-Float-based (ScheduleIQ 2.0
+          Phase 2 Analytical Integrity Correction: this section is now
+          explicitly Total-Float-only, never the verified Longest Path
+          flag, so its title/labels must never say "Driving Path" again —
+          that implies the P6 driving_path_flag, a different, separate
+          signal this section does not use. See cp.methodologyNote below
+          for the full, authoritative statement of what this measures. */}
+      <UiSectionTitle>Critical Path Movement (Total Float ≤ 0)</UiSectionTitle>
       <div style={{ fontSize: 10, color: C.purple, fontWeight: 700, textTransform: "uppercase", marginBottom: 8 }}>{cp.methodologyNote}</div>
       <div style={{ display: "flex", flexWrap: "wrap", gap: 10, marginBottom: 12 }}>
         <StatCard label="Stayed Critical" value={cp.stayedCriticalCount ?? 0} />
@@ -765,7 +771,7 @@ function UpdateIntelligencePanel({ result }: { result: any }) {
       )}
       <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>
         <div style={{ flex: "1 1 300px" }}>
-          <div style={{ fontSize: 11, fontWeight: 700, color: C.muted, textTransform: "uppercase", marginBottom: 6 }}>Previous Critical/Driving Path Trace ({(cp.stayedCritical || []).length + (cp.leftCriticalPath || []).length})</div>
+          <div style={{ fontSize: 11, fontWeight: 700, color: C.muted, textTransform: "uppercase", marginBottom: 6 }}>Previous Critical Path (Total Float ≤ 0) ({(cp.stayedCritical || []).length + (cp.leftCriticalPath || []).length})</div>
           <VirtualizedTable
             rows={[...(cp.stayedCritical || []), ...(cp.leftCriticalPath || [])]}
             emptyMessage="No critical activities in the previous update."
@@ -777,7 +783,7 @@ function UpdateIntelligencePanel({ result }: { result: any }) {
           />
         </div>
         <div style={{ flex: "1 1 300px" }}>
-          <div style={{ fontSize: 11, fontWeight: 700, color: C.muted, textTransform: "uppercase", marginBottom: 6 }}>Current Critical/Driving Path Trace ({(cp.stayedCritical || []).length + (cp.becameCritical || []).length})</div>
+          <div style={{ fontSize: 11, fontWeight: 700, color: C.muted, textTransform: "uppercase", marginBottom: 6 }}>Current Critical Path (Total Float ≤ 0) ({(cp.stayedCritical || []).length + (cp.becameCritical || []).length})</div>
           <VirtualizedTable
             rows={[...(cp.stayedCritical || []), ...(cp.becameCritical || [])]}
             emptyMessage="No critical activities in the current update."

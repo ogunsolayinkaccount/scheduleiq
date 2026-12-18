@@ -180,27 +180,49 @@ class FloatMovementTests(SimpleTestCase):
         self.assertEqual(result['recoveredFromNegativeFloatCount'], 1)
 
     def test_newly_critical(self):
-        prev = [make_activity('A1', total_float=5.0, is_critical=False)]
-        curr = [make_activity('A1', total_float=5.0, is_critical=True)]
+        # A genuine Total Float crossing (5.0 -> -1.0) — the only thing
+        # compute_float_movement's criticality now responds to.
+        prev = [make_activity('A1', total_float=5.0)]
+        curr = [make_activity('A1', total_float=-1.0)]
         rows = ui.build_activity_movement(prev, curr)
         result = ui.compute_float_movement(rows, prev, curr)
         self.assertEqual(result['newlyCriticalCount'], 1)
 
     def test_left_critical_path(self):
-        prev = [make_activity('A1', total_float=0.0, is_critical=True)]
-        curr = [make_activity('A1', total_float=5.0, is_critical=False)]
+        prev = [make_activity('A1', total_float=0.0)]
+        curr = [make_activity('A1', total_float=5.0)]
         rows = ui.build_activity_movement(prev, curr)
         result = ui.compute_float_movement(rows, prev, curr)
         self.assertEqual(result['leftCriticalPathCount'], 1)
 
-    def test_prefers_imported_driving_path_flag_over_total_float(self):
-        # onLongestPath explicitly False even though totalFloat<=0 would
-        # otherwise imply critical — the imported P6 signal wins.
+    def test_isCritical_disagreeing_with_total_float_alone_is_not_a_transition(self):
+        # ScheduleIQ 2.0 Phase 2 Analytical Integrity Correction: the
+        # imported isCritical flag flips, but Total Float itself never
+        # crosses zero (stays 5.0, never critical by the Total-Float
+        # convention) — compute_float_movement's criticality is Total-
+        # Float-ONLY now, so this must NOT register as newly critical.
+        prev = [make_activity('A1', total_float=5.0, is_critical=False)]
+        curr = [make_activity('A1', total_float=5.0, is_critical=True)]
+        rows = ui.build_activity_movement(prev, curr)
+        result = ui.compute_float_movement(rows, prev, curr)
+        self.assertEqual(result['newlyCriticalCount'], 0)
+
+    def test_onLongestPath_flag_never_influences_float_movement_criticality(self):
+        # ScheduleIQ 2.0 Phase 2 Analytical Integrity Correction: Total
+        # Float stays <= 0 on both sides (already critical, stays
+        # critical — no transition), while onLongestPath flips from False
+        # to True. The old _on_driving_path() would have misread this as
+        # "newly critical" because it preferred the (here, merely
+        # unverified-by-default) onLongestPath flag over Total Float.
+        # Verified Longest Path transitions are a SEPARATE, correctly-
+        # labeled measure — see test_longest_path_transitions_never_use_total_float
+        # in LongestPathTransitionTests — never folded into this one.
         prev = [make_activity('A1', total_float=0.0, onLongestPath=False)]
         curr = [make_activity('A1', total_float=0.0, onLongestPath=True)]
         rows = ui.build_activity_movement(prev, curr)
         result = ui.compute_float_movement(rows, prev, curr)
-        self.assertEqual(result['newlyCriticalCount'], 1)
+        self.assertEqual(result['newlyCriticalCount'], 0)
+        self.assertEqual(result['leftCriticalPathCount'], 0)
 
 
 class LogicChangeTests(SimpleTestCase):
@@ -367,6 +389,149 @@ class CriticalPathMovementTests(SimpleTestCase):
         self.assertIn('Trace', result['methodologyNote'])
         self.assertNotIn('CPM recalculation', result['methodologyNote'].replace('not a ScheduleIQ CPM recalculation', ''))
 
+    def test_never_influenced_by_onLongestPath(self):
+        # ScheduleIQ 2.0 Phase 2 Analytical Integrity Correction regression:
+        # onLongestPath flips but Total Float never crosses zero on either
+        # side — must never register as a criticality transition here.
+        prev = [make_activity('A1', total_float=8.0, is_critical=False, onLongestPath=False)]
+        curr = [make_activity('A1', total_float=8.0, is_critical=False, onLongestPath=True)]
+        rows = ui.build_activity_movement(prev, curr)
+        result = ui.compute_critical_path_movement(rows, prev, curr)
+        self.assertEqual(result['becameCriticalCount'], 0)
+        self.assertEqual(result['leftCriticalPathCount'], 0)
+        self.assertEqual(result['criticalityBasis'], 'TOTAL_FLOAT_LTE_ZERO')
+
+
+class LongestPathTransitionTests(SimpleTestCase):
+    """ScheduleIQ 2.0 Phase 2 Analytical Integrity Correction — verified
+    Longest Path transitions, deliberately independent of Total-Float-
+    based criticality (CriticalPathMovementTests above)."""
+
+    def test_verified_yes_to_yes_is_stayed(self):
+        prev = [make_activity('A1', onLongestPath=True, onLongestPathVerified=True)]
+        curr = [make_activity('A1', onLongestPath=True, onLongestPathVerified=True)]
+        rows = ui.build_activity_movement(prev, curr)
+        result = ui.compute_longest_path_transitions(rows, prev, curr)
+        self.assertEqual(result['stayedOnLongestPathCount'], 1)
+        self.assertEqual(result['becameOnLongestPathCount'], 0)
+
+    def test_verified_no_to_yes_is_became(self):
+        prev = [make_activity('A1', onLongestPath=False, onLongestPathVerified=True)]
+        curr = [make_activity('A1', onLongestPath=True, onLongestPathVerified=True)]
+        rows = ui.build_activity_movement(prev, curr)
+        result = ui.compute_longest_path_transitions(rows, prev, curr)
+        self.assertEqual(result['becameOnLongestPathCount'], 1)
+        self.assertEqual(result['unknownCoverageTransitionsCount'], 0)
+
+    def test_verified_yes_to_no_is_left(self):
+        prev = [make_activity('A1', onLongestPath=True, onLongestPathVerified=True)]
+        curr = [make_activity('A1', onLongestPath=False, onLongestPathVerified=True)]
+        rows = ui.build_activity_movement(prev, curr)
+        result = ui.compute_longest_path_transitions(rows, prev, curr)
+        self.assertEqual(result['leftLongestPathCount'], 1)
+
+    def test_unknown_legacy_to_verified_yes_is_not_a_verified_transition(self):
+        # prev has NO onLongestPathVerified key at all (UNKNOWN_LEGACY —
+        # make_activity's default, since it never sets this key unless
+        # passed explicitly) — this must land in unknownCoverageTransitions,
+        # never becameOnLongestPath, even though curr is genuinely verified YES.
+        prev = [make_activity('A1')]
+        curr = [make_activity('A1', onLongestPath=True, onLongestPathVerified=True)]
+        rows = ui.build_activity_movement(prev, curr)
+        result = ui.compute_longest_path_transitions(rows, prev, curr)
+        self.assertEqual(result['becameOnLongestPathCount'], 0)
+        self.assertEqual(result['unknownCoverageTransitionsCount'], 1)
+
+    def test_unavailable_to_verified_no_is_not_a_verified_transition(self):
+        # prev has onLongestPathVerified=False (checked, genuinely absent
+        # from the source file) — UNAVAILABLE, not a confirmed NO.
+        prev = [make_activity('A1', onLongestPath=False, onLongestPathVerified=False)]
+        curr = [make_activity('A1', onLongestPath=False, onLongestPathVerified=True)]
+        rows = ui.build_activity_movement(prev, curr)
+        result = ui.compute_longest_path_transitions(rows, prev, curr)
+        self.assertEqual(result['leftLongestPathCount'], 0)
+        self.assertEqual(result['becameOnLongestPathCount'], 0)
+        self.assertEqual(result['unknownCoverageTransitionsCount'], 1)
+
+    def test_never_derived_from_total_float(self):
+        # Total Float crosses from positive to deeply negative, but
+        # onLongestPathVerified is never present on either side — must
+        # register as unknownCoverageTransitions, NEVER inferred from the
+        # Total Float crossing (that would be exactly the bug being fixed).
+        prev = [make_activity('A1', total_float=10.0)]
+        curr = [make_activity('A1', total_float=-20.0)]
+        rows = ui.build_activity_movement(prev, curr)
+        result = ui.compute_longest_path_transitions(rows, prev, curr)
+        self.assertEqual(result['becameOnLongestPathCount'], 0)
+        self.assertEqual(result['stayedOnLongestPathCount'], 0)
+        self.assertEqual(result['unknownCoverageTransitionsCount'], 1)
+
+    def test_coverage_reports_both_versions_independently(self):
+        prev = [make_activity('A1', onLongestPath=True, onLongestPathVerified=True),
+                make_activity('A2')]
+        curr = [make_activity('A1', onLongestPath=True, onLongestPathVerified=True),
+                make_activity('A2', onLongestPath=False, onLongestPathVerified=True)]
+        result = ui.compute_longest_path_transitions(ui.build_activity_movement(prev, curr), prev, curr)
+        self.assertEqual(result['previousCoverage']['yes'], 1)
+        self.assertEqual(result['previousCoverage']['unknownLegacy'], 1)
+        self.assertEqual(result['currentCoverage']['yes'], 1)
+        self.assertEqual(result['currentCoverage']['no'], 1)
+        self.assertEqual(result['currentCoverage']['unknownLegacy'], 0)
+
+    def test_methodology_note_never_mentions_total_float(self):
+        result = ui.compute_longest_path_transitions([], [], [])
+        self.assertNotIn('Total Float', result['methodologyNote'].split('never derived from')[0])
+
+
+class ProjectCompletionMovementTests(SimpleTestCase):
+    """ScheduleIQ 2.0 Phase 2 Analytical Integrity Correction — project
+    completion movement, independent of both criticality and Longest Path."""
+
+    def test_contractual_milestone_matched_in_both_versions_is_verified(self):
+        prev = [make_activity('MS1', is_milestone=True, b_finish='2026-09-01')]
+        curr = [make_activity('MS1', is_milestone=True, b_finish='2026-09-15')]
+        result = ui.compute_project_completion_movement(prev, curr, contractual_completion_activity_id='MS1')
+        self.assertEqual(result['method'], 'CONTRACTUAL_COMPLETION_MILESTONE')
+        self.assertEqual(result['movementDays'], 14)
+        self.assertIn('Verified', result['methodologyNote'])
+
+    def test_contractual_milestone_missing_from_one_version_falls_through(self):
+        prev = [make_activity('MS2', is_milestone=True, b_finish='2026-09-01')]
+        curr = [make_activity('MS2', is_milestone=True, b_finish='2026-09-10')]
+        # Designated completion milestone id doesn't exist in either version.
+        result = ui.compute_project_completion_movement(prev, curr, contractual_completion_activity_id='MS1')
+        self.assertNotEqual(result['method'], 'CONTRACTUAL_COMPLETION_MILESTONE')
+
+    def test_no_designated_milestone_uses_labeled_proxy(self):
+        prev = [make_activity('MS1', is_milestone=True, b_finish='2026-09-01'),
+                make_activity('MS2', is_milestone=True, b_finish='2026-08-01')]
+        curr = [make_activity('MS1', is_milestone=True, b_finish='2026-09-20'),
+                make_activity('MS2', is_milestone=True, b_finish='2026-08-05')]
+        result = ui.compute_project_completion_movement(prev, curr, contractual_completion_activity_id=None)
+        self.assertEqual(result['method'], 'LATEST_COMMON_MILESTONE_PROXY')
+        self.assertEqual(result['activityId'], 'MS1')  # latest-finishing in curr
+        self.assertEqual(result['movementDays'], 19)
+        self.assertIn('Not verified', result['methodologyNote'])
+
+    def test_no_milestones_at_all_is_unavailable_not_zero(self):
+        prev = [make_activity('A1')]
+        curr = [make_activity('A1')]
+        result = ui.compute_project_completion_movement(prev, curr, contractual_completion_activity_id=None)
+        self.assertEqual(result['method'], 'UNAVAILABLE')
+        self.assertIsNone(result['movementDays'])
+
+    def test_never_uses_driving_path_or_critical_path_endpoint(self):
+        # No milestones exist at all, so the old conflated behavior (a
+        # driving-path/critical-path endpoint proxy) would have had
+        # something to compute from Total Float alone — the corrected
+        # version must still report Unavailable, never substituting one.
+        result = ui.compute_project_completion_movement(
+            [make_activity('A1', total_float=-5.0)], [make_activity('A1', total_float=-5.0)],
+            contractual_completion_activity_id=None,
+        )
+        self.assertEqual(result['method'], 'UNAVAILABLE')
+        self.assertIsNone(result['movementDays'])
+
 
 class DriverAnalysisTests(SimpleTestCase):
     def test_ranks_by_slipped_count(self):
@@ -452,7 +617,8 @@ class OrchestratorTests(SimpleTestCase):
         result = ui.build_update_intelligence(prev, curr, DD_PREV, DD_CURR)
         for key in ('movementRows', 'movementCounts', 'forecastCommitment', 'reliability', 'floatMovement',
                     'logicChanges', 'constraintChanges', 'durationChanges', 'milestoneMovement',
-                    'criticalPathMovement', 'criticalPathShiftSummary', 'driverAnalysis', 'narrative', 'lookaheadChange'):
+                    'criticalPathMovement', 'longestPathTransitions', 'projectCompletionMovement',
+                    'criticalPathShiftSummary', 'driverAnalysis', 'narrative', 'lookaheadChange'):
             self.assertIn(key, result)
         self.assertEqual(result['previousDataDate'], '2026-08-14')
         self.assertEqual(result['currentDataDate'], '2026-08-21')

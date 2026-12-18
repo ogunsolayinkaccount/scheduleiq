@@ -175,6 +175,52 @@ def _variance(d1: Optional[str], d2: Optional[str], calendar: Optional[CalendarD
     return {'calendarDays': calendar_days, 'workingDays': working_days, 'calendarConfident': calendar is not None}
 
 
+def classify_longest_path_status(a: dict) -> str:
+    """The ONE place Longest Path provenance is classified — reused by
+    build_activity_analysis below AND by update_intelligence.py's cross-
+    version transition logic (ScheduleIQ 2.0 Phase 2 Analytical Integrity
+    Correction), so there is exactly one implementation of this rule, not
+    two that can drift apart.
+
+    Four states, never collapsed to a boolean:
+      YES / NO            — onLongestPathVerified is True; onLongestPath
+                             itself says whether this activity is on it.
+      UNAVAILABLE         — onLongestPathVerified is explicitly False: the
+                             source file's own TASK table was checked and
+                             genuinely lacked the driving_path_flag for
+                             this row.
+      UNKNOWN_LEGACY       — onLongestPathVerified is absent entirely (an
+                             activity parsed before this field existed).
+                             This MUST stay distinct from UNAVAILABLE,
+                             which asserts "we checked and it's missing" —
+                             a claim that cannot be made about data parsed
+                             before the check existed — and must never be
+                             read as a confirmed NO.
+    Never derived from Total Float or isCritical — see
+    activity_analysis.ENGINE_VERSION's module docstring and parsers.py's
+    XER/MSP-XML/PDF parsers / column_mapping.py for where the other three
+    states are decided, at parse time, from the source file itself; this
+    only classifies what they already determined.
+    """
+    lp_verified = a.get('onLongestPathVerified')
+    if lp_verified is None:
+        return 'UNKNOWN_LEGACY'
+    if lp_verified:
+        return 'YES' if a.get('onLongestPath') else 'NO'
+    return 'UNAVAILABLE'
+
+
+def classify_total_float_criticality(a: dict) -> Optional[bool]:
+    """Total-Float-based criticality (Total Float <= 0) — ALWAYS exactly
+    this one, explicitly labeled, convention; never conflated with
+    verified Longest Path membership (classify_longest_path_status above)
+    and never silently substituted for it. None when Total Float itself
+    is unavailable for this activity — never defaulted to a guessed
+    value."""
+    tf = _num(a.get('totalFloat'))
+    return (tf <= 0) if tf is not None else None
+
+
 def is_activity_complete(a: dict) -> bool:
     """The one place 'Complete' is defined for float-display purposes —
     reused by float_intelligence.compute_float_trend so a historical
@@ -425,13 +471,7 @@ def build_activity_analysis(
         # MSP-XML/PDF parsers and column_mapping.py for where the other
         # three states are decided, at parse time, from the source file
         # itself — this only classifies what they already determined. ──
-        _lp_verified = a.get('onLongestPathVerified')
-        if _lp_verified is None:
-            longest_path_status = 'UNKNOWN_LEGACY'
-        elif _lp_verified:
-            longest_path_status = 'YES' if a.get('onLongestPath') else 'NO'
-        else:
-            longest_path_status = 'UNAVAILABLE'
+        longest_path_status = classify_longest_path_status(a)
 
         rows.append({
             # Identity
