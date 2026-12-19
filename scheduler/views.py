@@ -54,6 +54,9 @@ from . import risk_register
 from . import driving_chain
 from . import activity_analysis
 from . import version_chronology
+from . import time_machine_history
+from . import schedule_logic_intelligence
+from . import executive_overview
 from . import float_intelligence
 from .cost_engine import compute_cost_summary, compute_productivity, EV_METHODS, PV_METHODS, GROUP_FIELD_MAP
 from . import trend_engine
@@ -672,6 +675,622 @@ def project_time_machine_summary(request, pk):
         'narrative': result.get('narrative'),
         'engineVersion': result.get('engineVersion'),
     })
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Project Time Machine — multi-version historical analysis (ScheduleIQ 2.0
+# Phase 2C, first increment): version-trend, milestone-history, activity-
+# history, activity-search. Shared version-range resolution below never
+# trusts caller-supplied order — always re-derives it from version_
+# chronology.chronological_versions, the same single choke-point every
+# other CURRENT/PREVIOUS/BASELINE resolution in this codebase already
+# goes through. Every version id is validated against THIS project only
+# — a version from another project 404s, the same construction-based
+# authorization the two-version /time-machine/summary/ endpoint relies on.
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _resolve_version_range(project, request):
+    """Returns (ordered_versions, error_response_or_None). `ordered_versions`
+    is oldest-first (reversed from chronological_versions's newest-first),
+    matching a left-to-right timeline reading order. Supports either an
+    explicit `versionIds` CSV (any subset, in any order — always re-sorted
+    chronologically here, never trusting the caller's order) or
+    `startVersion`+`endVersion` (an inclusive range within the project's
+    own chronological list, so the caller can select "every version
+    between X and Y" without enumerating each one)."""
+    from .models import ScheduleUpload
+
+    newest_first = version_chronology.chronological_versions(project)
+    oldest_first = list(reversed(newest_first))
+    by_id = {str(v.id): v for v in oldest_first}
+
+    version_ids_param = request.GET.get('versionIds')
+    if version_ids_param:
+        requested_ids = [v.strip() for v in version_ids_param.split(',') if v.strip()]
+        if not requested_ids:
+            return None, error_response('versionIds was provided but empty.', status=400)
+        for vid in requested_ids:
+            if vid not in by_id:
+                return None, error_response(f'Version {vid} was not found for this project.', status=404)
+        selected_ids = set(requested_ids)
+        return [v for v in oldest_first if str(v.id) in selected_ids], None
+
+    start_id = request.GET.get('startVersion')
+    end_id = request.GET.get('endVersion')
+    if start_id and end_id:
+        if start_id not in by_id:
+            return None, error_response('startVersion was not found for this project.', status=404)
+        if end_id not in by_id:
+            return None, error_response('endVersion was not found for this project.', status=404)
+        ids_in_order = [str(v.id) for v in oldest_first]
+        start_idx, end_idx = ids_in_order.index(start_id), ids_in_order.index(end_id)
+        if start_idx > end_idx:
+            start_idx, end_idx = end_idx, start_idx
+        return oldest_first[start_idx:end_idx + 1], None
+
+    return None, error_response('Provide either versionIds, or both startVersion and endVersion.', status=400)
+
+
+def _versions_data(ordered_versions):
+    return [{
+        'versionId': str(v.id), 'versionLabel': v.version_label or v.original_filename,
+        'dataDate': (_effective_data_date(v).isoformat() if _effective_data_date(v) else None),
+        'activities': v.activities_json,
+    } for v in ordered_versions]
+
+
+def _resolve_version_pair(project, request):
+    """Resolves `referenceVersion`+`comparisonVersion` — the same explicit,
+    user-chosen single-pair selection the Two-Version Comparison tab and
+    project_time_machine_summary already use (never an auto-resolved
+    current/previous pair). Returns (reference, comparison,
+    error_response_or_None); both ScheduleUpload rows are already
+    confirmed to belong to THIS project — a version id from another
+    project simply won't match and 404s."""
+    from .models import ScheduleUpload
+
+    reference_id = request.GET.get('referenceVersion')
+    comparison_id = request.GET.get('comparisonVersion')
+    if not reference_id or not comparison_id:
+        return None, None, error_response('referenceVersion and comparisonVersion are both required.', status=400)
+    if reference_id == comparison_id:
+        return None, None, error_response('referenceVersion and comparisonVersion must be different versions.', status=400)
+
+    reference = ScheduleUpload.objects.filter(pk=reference_id, project=project, is_deleted=False).first()
+    comparison = ScheduleUpload.objects.filter(pk=comparison_id, project=project, is_deleted=False).first()
+    if not reference:
+        return None, None, error_response('referenceVersion was not found for this project.', status=404)
+    if not comparison:
+        return None, None, error_response('comparisonVersion was not found for this project.', status=404)
+    return reference, comparison, None
+
+
+def _calendar_rows_data(schedule_upload):
+    """Plain dicts — one per persisted Calendar row for this version —
+    shaped exactly for schedule_logic_intelligence.compare_calendar_
+    definitions(). Distinct from _calendars_for() above, which merges
+    calendars from multiple uploads into one raw-calendar_id-keyed dict
+    for working-day math; calendar_id is per-upload-scoped (confirmed
+    empirically against live data), so that merge would be wrong for a
+    cross-version NAME-based definition comparison — this helper instead
+    keeps each version's rows separate, by design."""
+    return [{
+        'name': c.name, 'calendar_type': c.calendar_type, 'is_default': c.is_default,
+        'hours_per_day': c.hours_per_day, 'hours_per_week': c.hours_per_week,
+        'hours_per_month': c.hours_per_month, 'hours_per_year': c.hours_per_year,
+        'has_detailed_definition': c.has_detailed_definition,
+        'standard_workweek': c.standard_workweek, 'exceptions': c.exceptions,
+    } for c in schedule_upload.calendars.all()]
+
+
+@require_role('VIEWER')
+@require_http_methods(['GET'])
+def project_time_machine_version_trend(request, pk):
+    from .models import Project
+
+    try:
+        project = Project.objects.get(pk=pk)
+    except Exception:
+        return error_response('Project not found', status=404)
+
+    ordered, err = _resolve_version_range(project, request)
+    if err:
+        return err
+    if len(ordered) < 2:
+        return error_response('At least two versions are required for a historical trend.', status=400)
+    if len(ordered) > time_machine_history.MAX_VERSIONS:
+        return error_response(
+            f'Too many versions selected ({len(ordered)}) — the maximum for one trend request is {time_machine_history.MAX_VERSIONS}.',
+            status=400,
+        )
+
+    wbs = request.GET.get('wbs') or None
+    area = request.GET.get('area') or None
+    try:
+        result = time_machine_history.build_version_trend(_versions_data(ordered), wbs=wbs, area=area)
+    except Exception as exc:
+        import traceback
+        return error_response(f'Version trend failed: {exc} | {traceback.format_exc()[-600:]}', status=500)
+
+    return JsonResponse({'projectId': str(project.id), 'available': True, **result})
+
+
+@require_role('VIEWER')
+@require_http_methods(['GET'])
+def project_time_machine_milestone_history(request, pk):
+    from .models import MilestoneDefinition, Project, ScheduleUpload
+
+    try:
+        project = Project.objects.get(pk=pk)
+    except Exception:
+        return error_response('Project not found', status=404)
+
+    ordered, err = _resolve_version_range(project, request)
+    if err:
+        return err
+    if len(ordered) > time_machine_history.MAX_VERSIONS:
+        return error_response(
+            f'Too many versions selected ({len(ordered)}) — the maximum for one request is {time_machine_history.MAX_VERSIONS}.',
+            status=400,
+        )
+
+    milestone_ids_param = request.GET.get('milestoneActivityIds')
+    if not milestone_ids_param:
+        return error_response('milestoneActivityIds is required (comma-separated Activity IDs).', status=400)
+    milestone_ids = [m.strip() for m in milestone_ids_param.split(',') if m.strip()]
+
+    baseline_activities = None
+    baseline_id = request.GET.get('baselineVersion')
+    if baseline_id:
+        bv = ScheduleUpload.objects.filter(pk=baseline_id, project=project, is_deleted=False).first()
+        if not bv:
+            return error_response('baselineVersion was not found for this project.', status=404)
+        baseline_activities = bv.activities_json
+
+    try:
+        result = time_machine_history.build_milestone_history(_versions_data(ordered), milestone_ids, baseline_activities)
+    except Exception as exc:
+        import traceback
+        return error_response(f'Milestone history failed: {exc} | {traceback.format_exc()[-600:]}', status=500)
+
+    # Contractual-vs-ordinary, same register the Field Dashboard's
+    # Contractual Milestone Tracker and the two-version /time-machine/
+    # summary/ endpoint already use — a verified join, never inferred
+    # from a milestone's name or position.
+    contractual_ids = set(MilestoneDefinition.objects.filter(
+        project=project, activity_id__in=milestone_ids,
+    ).values_list('activity_id', flat=True))
+    for m in result['milestones']:
+        m['isContractual'] = m['activityId'] in contractual_ids
+
+    return JsonResponse({'projectId': str(project.id), 'available': True, **result})
+
+
+@require_role('VIEWER')
+@require_http_methods(['GET'])
+def project_time_machine_activity_history(request, pk):
+    from .models import Project
+
+    try:
+        project = Project.objects.get(pk=pk)
+    except Exception:
+        return error_response('Project not found', status=404)
+
+    ordered, err = _resolve_version_range(project, request)
+    if err:
+        return err
+    if len(ordered) > time_machine_history.MAX_VERSIONS:
+        return error_response(
+            f'Too many versions selected ({len(ordered)}) — the maximum for one request is {time_machine_history.MAX_VERSIONS}.',
+            status=400,
+        )
+
+    activity_id = request.GET.get('activityId')
+    if not activity_id:
+        return error_response('activityId is required.', status=400)
+
+    try:
+        result = time_machine_history.build_activity_history(_versions_data(ordered), activity_id)
+    except Exception as exc:
+        import traceback
+        return error_response(f'Activity history failed: {exc} | {traceback.format_exc()[-600:]}', status=500)
+
+    return JsonResponse({'projectId': str(project.id), 'available': True, **result})
+
+
+@require_role('VIEWER')
+@require_http_methods(['GET'])
+def project_time_machine_activity_search(request, pk):
+    from .models import Project
+
+    try:
+        project = Project.objects.get(pk=pk)
+    except Exception:
+        return error_response('Project not found', status=404)
+
+    ordered, err = _resolve_version_range(project, request)
+    if err:
+        return err
+
+    query = request.GET.get('q') or ''
+    milestones_only = (request.GET.get('milestonesOnly') or '').lower() in ('1', 'true')
+    wbs = request.GET.get('wbs') or None
+    area = request.GET.get('area') or None
+    results = time_machine_history.search_activities(_versions_data(ordered), query, milestones_only=milestones_only, wbs=wbs, area=area)
+    return JsonResponse({'projectId': str(project.id), 'available': True, 'results': results})
+
+
+@require_role('VIEWER')
+@require_http_methods(['GET'])
+def project_time_machine_relationship_changes(request, pk):
+    from .models import Project
+
+    try:
+        project = Project.objects.get(pk=pk)
+    except Exception:
+        return error_response('Project not found', status=404)
+
+    reference, comparison, err = _resolve_version_pair(project, request)
+    if err:
+        return err
+
+    try:
+        result = schedule_logic_intelligence.compare_relationships(reference.activities_json, comparison.activities_json)
+    except Exception as exc:
+        import traceback
+        return error_response(f'Relationship comparison failed: {exc} | {traceback.format_exc()[-600:]}', status=500)
+
+    return JsonResponse({'projectId': str(project.id), 'available': True, **result})
+
+
+@require_role('VIEWER')
+@require_http_methods(['GET'])
+def project_time_machine_calendar_changes(request, pk):
+    from .models import Project
+
+    try:
+        project = Project.objects.get(pk=pk)
+    except Exception:
+        return error_response('Project not found', status=404)
+
+    reference, comparison, err = _resolve_version_pair(project, request)
+    if err:
+        return err
+
+    try:
+        assignments = schedule_logic_intelligence.compare_calendar_assignments(reference.activities_json, comparison.activities_json)
+        definitions = schedule_logic_intelligence.compare_calendar_definitions(_calendar_rows_data(reference), _calendar_rows_data(comparison))
+    except Exception as exc:
+        import traceback
+        return error_response(f'Calendar comparison failed: {exc} | {traceback.format_exc()[-600:]}', status=500)
+
+    return JsonResponse({
+        'projectId': str(project.id), 'available': True,
+        'engineVersion': schedule_logic_intelligence.ENGINE_VERSION,
+        'assignments': assignments, 'definitions': definitions,
+    })
+
+
+@require_role('VIEWER')
+@require_http_methods(['GET'])
+def project_time_machine_wbs_changes(request, pk):
+    from .models import Project
+
+    try:
+        project = Project.objects.get(pk=pk)
+    except Exception:
+        return error_response('Project not found', status=404)
+
+    reference, comparison, err = _resolve_version_pair(project, request)
+    if err:
+        return err
+
+    try:
+        result = schedule_logic_intelligence.compare_wbs(reference.activities_json, comparison.activities_json)
+    except Exception as exc:
+        import traceback
+        return error_response(f'WBS comparison failed: {exc} | {traceback.format_exc()[-600:]}', status=500)
+
+    return JsonResponse({'projectId': str(project.id), 'available': True, **result})
+
+
+@require_role('VIEWER')
+@require_http_methods(['GET'])
+def project_time_machine_executive_overview(request, pk):
+    from .models import MilestoneDefinition, Project, ScheduleUpload
+
+    try:
+        project = Project.objects.get(pk=pk)
+    except Exception:
+        return error_response('Project not found', status=404)
+
+    ordered, err = _resolve_version_range(project, request)
+    if err:
+        return err
+    if len(ordered) < 2:
+        return error_response('At least two versions are required for an executive overview.', status=400)
+    if len(ordered) > time_machine_history.MAX_VERSIONS:
+        return error_response(
+            f'Too many versions selected ({len(ordered)}) — the maximum for one request is {time_machine_history.MAX_VERSIONS}.',
+            status=400,
+        )
+
+    contractual = list(MilestoneDefinition.objects.filter(
+        project=project, milestone_category__in=['CONTRACTUAL_COMPLETION', 'CONTRACTUAL_INTERIM'],
+    ).values('activity_id', 'activity_name'))
+    contractual_milestones = [{'activityId': m['activity_id'], 'activityName': m['activity_name']} for m in contractual]
+
+    baseline_activities = None
+    baseline_id = request.GET.get('baselineVersion')
+    if baseline_id:
+        bv = ScheduleUpload.objects.filter(pk=baseline_id, project=project, is_deleted=False).first()
+        if not bv:
+            return error_response('baselineVersion was not found for this project.', status=404)
+        baseline_activities = bv.activities_json
+
+    wbs = request.GET.get('wbs') or None
+    area = request.GET.get('area') or None
+
+    try:
+        result = executive_overview.build_executive_overview(
+            project.name, _versions_data(ordered), contractual_milestones, baseline_activities, wbs=wbs, area=area,
+        )
+    except Exception as exc:
+        import traceback
+        return error_response(f'Executive overview failed: {exc} | {traceback.format_exc()[-600:]}', status=500)
+
+    return JsonResponse({'projectId': str(project.id), 'available': True, **result})
+
+
+def _period_label(ordered_versions):
+    first_dd = _effective_data_date(ordered_versions[0])
+    last_dd = _effective_data_date(ordered_versions[-1])
+    return f'{first_dd.isoformat() if first_dd else "Unavailable"} to {last_dd.isoformat() if last_dd else "Unavailable"}'
+
+
+@require_role('VIEWER')
+@require_http_methods(['GET'])
+def project_time_machine_export_milestone_evolution(request, pk):
+    from .models import MilestoneDefinition, Project, ScheduleUpload
+    from .time_machine_export import generate_milestone_evolution_excel
+
+    try:
+        project = Project.objects.get(pk=pk)
+    except Exception:
+        return error_response('Project not found', status=404)
+
+    ordered, err = _resolve_version_range(project, request)
+    if err:
+        return err
+    if len(ordered) > time_machine_history.MAX_VERSIONS:
+        return error_response(f'Too many versions selected — the maximum is {time_machine_history.MAX_VERSIONS}.', status=400)
+
+    milestone_ids_param = request.GET.get('milestoneActivityIds')
+    if not milestone_ids_param:
+        return error_response('milestoneActivityIds is required (comma-separated Activity IDs).', status=400)
+    milestone_ids = [m.strip() for m in milestone_ids_param.split(',') if m.strip()]
+
+    baseline_activities = None
+    baseline_id = request.GET.get('baselineVersion')
+    if baseline_id:
+        bv = ScheduleUpload.objects.filter(pk=baseline_id, project=project, is_deleted=False).first()
+        if not bv:
+            return error_response('baselineVersion was not found for this project.', status=404)
+        baseline_activities = bv.activities_json
+
+    try:
+        result = time_machine_history.build_milestone_history(_versions_data(ordered), milestone_ids, baseline_activities)
+        contractual_ids = set(MilestoneDefinition.objects.filter(project=project, activity_id__in=milestone_ids).values_list('activity_id', flat=True))
+        for m in result['milestones']:
+            m['isContractual'] = m['activityId'] in contractual_ids
+        xlsx_bytes = generate_milestone_evolution_excel(result['milestones'], project.name, _period_label(ordered))
+    except Exception as exc:
+        import traceback
+        return error_response(f'Excel export error: {exc} | {traceback.format_exc()[-600:]}', status=500)
+
+    response = HttpResponse(xlsx_bytes, content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+    response['Content-Disposition'] = f'attachment; filename="{project.name}_milestone_evolution.xlsx"'.replace(' ', '_')
+    return response
+
+
+@require_role('VIEWER')
+@require_http_methods(['GET'])
+def project_time_machine_export_criticality_trend(request, pk):
+    from .models import Project
+    from .time_machine_export import generate_criticality_trend_excel
+
+    try:
+        project = Project.objects.get(pk=pk)
+    except Exception:
+        return error_response('Project not found', status=404)
+
+    ordered, err = _resolve_version_range(project, request)
+    if err:
+        return err
+    if len(ordered) < 2:
+        return error_response('At least two versions are required for a historical trend.', status=400)
+    if len(ordered) > time_machine_history.MAX_VERSIONS:
+        return error_response(f'Too many versions selected — the maximum is {time_machine_history.MAX_VERSIONS}.', status=400)
+
+    wbs = request.GET.get('wbs') or None
+    area = request.GET.get('area') or None
+
+    try:
+        trend = time_machine_history.build_version_trend(_versions_data(ordered), wbs=wbs, area=area)
+        xlsx_bytes = generate_criticality_trend_excel(trend, project.name, _period_label(ordered))
+    except Exception as exc:
+        import traceback
+        return error_response(f'Excel export error: {exc} | {traceback.format_exc()[-600:]}', status=500)
+
+    response = HttpResponse(xlsx_bytes, content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+    response['Content-Disposition'] = f'attachment; filename="{project.name}_criticality_trend.xlsx"'.replace(' ', '_')
+    return response
+
+
+@require_role('VIEWER')
+@require_http_methods(['GET'])
+def project_time_machine_export_relationship_changes(request, pk):
+    from .models import Project
+    from .time_machine_export import generate_relationship_changes_excel
+
+    try:
+        project = Project.objects.get(pk=pk)
+    except Exception:
+        return error_response('Project not found', status=404)
+
+    reference, comparison, err = _resolve_version_pair(project, request)
+    if err:
+        return err
+
+    try:
+        result = schedule_logic_intelligence.compare_relationships(reference.activities_json, comparison.activities_json)
+        xlsx_bytes = generate_relationship_changes_excel(
+            result, project.name, reference.version_label or reference.original_filename, comparison.version_label or comparison.original_filename,
+        )
+    except Exception as exc:
+        import traceback
+        return error_response(f'Excel export error: {exc} | {traceback.format_exc()[-600:]}', status=500)
+
+    response = HttpResponse(xlsx_bytes, content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+    response['Content-Disposition'] = f'attachment; filename="{project.name}_relationship_changes.xlsx"'.replace(' ', '_')
+    return response
+
+
+@require_role('VIEWER')
+@require_http_methods(['GET'])
+def project_time_machine_export_calendar_changes(request, pk):
+    from .models import Project
+    from .time_machine_export import generate_calendar_changes_excel
+
+    try:
+        project = Project.objects.get(pk=pk)
+    except Exception:
+        return error_response('Project not found', status=404)
+
+    reference, comparison, err = _resolve_version_pair(project, request)
+    if err:
+        return err
+
+    try:
+        assignments = schedule_logic_intelligence.compare_calendar_assignments(reference.activities_json, comparison.activities_json)
+        definitions = schedule_logic_intelligence.compare_calendar_definitions(_calendar_rows_data(reference), _calendar_rows_data(comparison))
+        xlsx_bytes = generate_calendar_changes_excel(
+            assignments, definitions, project.name, reference.version_label or reference.original_filename, comparison.version_label or comparison.original_filename,
+        )
+    except Exception as exc:
+        import traceback
+        return error_response(f'Excel export error: {exc} | {traceback.format_exc()[-600:]}', status=500)
+
+    response = HttpResponse(xlsx_bytes, content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+    response['Content-Disposition'] = f'attachment; filename="{project.name}_calendar_changes.xlsx"'.replace(' ', '_')
+    return response
+
+
+@require_role('VIEWER')
+@require_http_methods(['GET'])
+def project_time_machine_export_wbs_changes(request, pk):
+    from .models import Project
+    from .time_machine_export import generate_wbs_changes_excel
+
+    try:
+        project = Project.objects.get(pk=pk)
+    except Exception:
+        return error_response('Project not found', status=404)
+
+    reference, comparison, err = _resolve_version_pair(project, request)
+    if err:
+        return err
+
+    try:
+        result = schedule_logic_intelligence.compare_wbs(reference.activities_json, comparison.activities_json)
+        xlsx_bytes = generate_wbs_changes_excel(
+            result, project.name, reference.version_label or reference.original_filename, comparison.version_label or comparison.original_filename,
+        )
+    except Exception as exc:
+        import traceback
+        return error_response(f'Excel export error: {exc} | {traceback.format_exc()[-600:]}', status=500)
+
+    response = HttpResponse(xlsx_bytes, content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+    response['Content-Disposition'] = f'attachment; filename="{project.name}_wbs_changes.xlsx"'.replace(' ', '_')
+    return response
+
+
+@require_role('VIEWER')
+@require_http_methods(['GET'])
+def project_time_machine_export_executive_summary(request, pk):
+    from .models import MilestoneDefinition, Project, ScheduleUpload
+    from .time_machine_export import generate_executive_summary_excel
+
+    try:
+        project = Project.objects.get(pk=pk)
+    except Exception:
+        return error_response('Project not found', status=404)
+
+    ordered, err = _resolve_version_range(project, request)
+    if err:
+        return err
+    if len(ordered) < 2:
+        return error_response('At least two versions are required for an executive overview.', status=400)
+    if len(ordered) > time_machine_history.MAX_VERSIONS:
+        return error_response(f'Too many versions selected — the maximum is {time_machine_history.MAX_VERSIONS}.', status=400)
+
+    contractual = list(MilestoneDefinition.objects.filter(
+        project=project, milestone_category__in=['CONTRACTUAL_COMPLETION', 'CONTRACTUAL_INTERIM'],
+    ).values('activity_id', 'activity_name'))
+    contractual_milestones = [{'activityId': m['activity_id'], 'activityName': m['activity_name']} for m in contractual]
+
+    baseline_activities = None
+    baseline_id = request.GET.get('baselineVersion')
+    if baseline_id:
+        bv = ScheduleUpload.objects.filter(pk=baseline_id, project=project, is_deleted=False).first()
+        if not bv:
+            return error_response('baselineVersion was not found for this project.', status=404)
+        baseline_activities = bv.activities_json
+
+    try:
+        overview = executive_overview.build_executive_overview(project.name, _versions_data(ordered), contractual_milestones, baseline_activities)
+        xlsx_bytes = generate_executive_summary_excel(overview, project.name)
+    except Exception as exc:
+        import traceback
+        return error_response(f'Excel export error: {exc} | {traceback.format_exc()[-600:]}', status=500)
+
+    response = HttpResponse(xlsx_bytes, content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+    response['Content-Disposition'] = f'attachment; filename="{project.name}_executive_overview.xlsx"'.replace(' ', '_')
+    return response
+
+
+@require_role('VIEWER')
+@require_http_methods(['GET'])
+def project_time_machine_export_activity_history(request, pk):
+    from .models import Project
+    from .time_machine_export import generate_activity_history_excel
+
+    try:
+        project = Project.objects.get(pk=pk)
+    except Exception:
+        return error_response('Project not found', status=404)
+
+    ordered, err = _resolve_version_range(project, request)
+    if err:
+        return err
+    if len(ordered) > time_machine_history.MAX_VERSIONS:
+        return error_response(f'Too many versions selected — the maximum is {time_machine_history.MAX_VERSIONS}.', status=400)
+
+    activity_id = request.GET.get('activityId')
+    if not activity_id:
+        return error_response('activityId is required.', status=400)
+
+    try:
+        result = time_machine_history.build_activity_history(_versions_data(ordered), activity_id)
+        activity_name = next((r.get('activityName') for r in result['rows'] if r.get('present')), '')
+        xlsx_bytes = generate_activity_history_excel(result, project.name, activity_name, _period_label(ordered))
+    except Exception as exc:
+        import traceback
+        return error_response(f'Excel export error: {exc} | {traceback.format_exc()[-600:]}', status=500)
+
+    response = HttpResponse(xlsx_bytes, content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+    response['Content-Disposition'] = f'attachment; filename="{project.name}_{activity_id}_activity_history.xlsx"'.replace(' ', '_')
+    return response
 
 
 # ─────────────────────────────────────────────────────────────────────────────
