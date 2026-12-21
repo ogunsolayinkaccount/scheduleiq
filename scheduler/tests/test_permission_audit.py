@@ -88,6 +88,8 @@ EXPECTED_ROLES = {
     'project_ai_chat': {'default': S},
     'project_recovery_scenarios': {'default': V, 'POST': S},
     'project_recovery_scenario_detail': {'default': V, 'PUT': S, 'PATCH': S, 'DELETE': S},
+    'project_recovery_control_run': {'default': V},
+    'project_recovery_scenarios_compare': {'default': V},
     'project_risk_register': {'default': V},
     'project_risk_detail': {'default': S},
     'project_risk_driving_chain': {'default': V},

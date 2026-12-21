@@ -20,6 +20,7 @@ import Dashboard from "./Dashboard";
 import FieldDashboard from "./FieldDashboard";
 import CommandCenter from "./CommandCenter";
 import TimeMachine from "./TimeMachine";
+import RecoverySimulator from "./RecoverySimulator";
 import Sidebar from "./Sidebar";
 import { ThemeProvider } from "./theme";
 import IssueRegister from "./IssueRegister";
@@ -1198,7 +1199,7 @@ function Header({files,selectedIds,onSelectionChange,onSelectFiles,onReset,view,
             ambiguity flagged in review, so they're hidden (not merged —
             merging them without a verified architecture plan is explicitly
             out of scope) whenever Command Center is the active view. */}
-        {view!=="commandCenter"&&view!=="timeMachine"&&(
+        {view!=="commandCenter"&&view!=="timeMachine"&&view!=="recoverySimulator"&&(
           <>
             <ProjectSelector files={files} selectedIds={selectedIds} onChange={onSelectionChange} onDelete={onDeleteProject}/>
             <IntelligenceSync files={files}/>
@@ -1227,7 +1228,7 @@ function Header({files,selectedIds,onSelectionChange,onSelectFiles,onReset,view,
             </div>
           </>
         )}
-        {(view==="commandCenter"||view==="timeMachine")&&(
+        {(view==="commandCenter"||view==="timeMachine"||view==="recoverySimulator")&&(
           <span style={{fontSize:11,color:C.muted2,fontStyle:"italic"}}>
             Project, version, and Data Date for {view==="commandCenter"?"Command Center":"Time Machine"} are selected below — this bar's legacy project list and session Data Date don't apply here.
           </span>
@@ -6536,7 +6537,7 @@ function AppShell(){
       {/* Data date banner — shown when not today. Never on Command Center:
           this is the same legacy, session-only context hidden in Header
           above, for the same reason (ScheduleIQ 2.0 §4). */}
-      {view!=="commandCenter"&&view!=="timeMachine"&&dataDate!==new Date().toISOString().slice(0,10)&&(
+      {view!=="commandCenter"&&view!=="timeMachine"&&view!=="recoverySimulator"&&dataDate!==new Date().toISOString().slice(0,10)&&(
         <div style={{background:dataDate>new Date().toISOString().slice(0,10)?"rgba(212,168,67,0.1)":"rgba(167,139,250,0.1)",borderBottom:`1px solid ${dataDate>new Date().toISOString().slice(0,10)?C.gold:C.purple}`,padding:"8px 22px",display:"flex",alignItems:"center",gap:12,fontSize:13}}>
           <span style={{fontSize:16}}>{dataDate>new Date().toISOString().slice(0,10)?"📅":"🕐"}</span>
           <span style={{color:dataDate>new Date().toISOString().slice(0,10)?C.gold:C.purple,fontWeight:600}}>
@@ -6573,7 +6574,7 @@ function AppShell(){
         {/* Left phase sidebar — only shown when a file is loaded, and never
             on the Command Center (ScheduleIQ 2.0 §6 — that space goes to
             the executive KPIs/module cards instead on that one view). */}
-        {M&&view!=="commandCenter"&&view!=="timeMachine"&&(()=>{
+        {M&&view!=="commandCenter"&&view!=="timeMachine"&&view!=="recoverySimulator"&&(()=>{
           const counts=Object.fromEntries(
             PHASE_CATS.map(p=>[p.id, adjustedActivities.filter((a:any)=>p.test(a)).length])
           );
@@ -6612,9 +6613,10 @@ function AppShell(){
               Dashboard, which has its own upload flow; the existing
               "+ Add Files" control in the header above still works
               exactly as before for the legacy/demo workflow). */}
-          {!M&&!metricsLoading&&!metricsError&&view!=="commandCenter"&&view!=="timeMachine"&&<HomeUploadPanel onLoad={handleLoad} onSelectFiles={handleSelectFilesToLoad}/>}
+          {!M&&!metricsLoading&&!metricsError&&view!=="commandCenter"&&view!=="timeMachine"&&view!=="recoverySimulator"&&<HomeUploadPanel onLoad={handleLoad} onSelectFiles={handleSelectFilesToLoad}/>}
           {view==="commandCenter"                  &&<CommandCenter onNavigate={handleCommandCenterNavigate}/>}
           {view==="timeMachine"                    &&<TimeMachine/>}
+          {view==="recoverySimulator"               &&<RecoverySimulator/>}
           {view==="dashboard"                      &&<Dashboard initialProjectId={preferredProjectId} initialVersionId={preferredVersionId}
             onOpenFloatAnalysis={handleDashboardOpenFloatAnalysis} onOpenActivityAnalysis={handleDashboardOpenActivityAnalysis}
             onOpenUpdateAnalysis={handleDashboardOpenUpdateAnalysis} onOpenRiskMilestones={handleDashboardOpenRiskMilestones}

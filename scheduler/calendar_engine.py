@@ -73,6 +73,8 @@ service below enforces this by returning None rather than guessing.
 
 from __future__ import annotations
 
+import functools
+import re
 from datetime import date, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -112,14 +114,29 @@ def _tokenize(raw: str) -> Optional[list]:
         # Expects raw[p] == '('
         p += 1
         header_start = p
-        depth = 0
         while p < length and raw[p] not in '()':
             p += 1
         header = raw[header_start:p]
         children: list = []
+        # Confirmed against a real captured P6 XER export (Project Barn,
+        # Phase 3B calendar parser audit): clndr_data is "pretty-printed"
+        # with DEL (0x7f) + space indentation BETWEEN sibling nodes, not
+        # tightly packed ")(" — e.g. "(...)\x7f\x7f  (...)" . Skipping any
+        # non-paren character here (never raising on it) is what makes
+        # this real structure parse at all; before this fix the loop
+        # below exited the instant it saw that whitespace instead of a
+        # '(', then found neither '(' nor ')' and raised, which is
+        # exactly why decode_calendar_data silently reported 'none'
+        # confidence against every real calendar in that project.
+        def _skip_junk(pos: int) -> int:
+            while pos < length and raw[pos] not in '()':
+                pos += 1
+            return pos
+        p = _skip_junk(p)
         while p < length and raw[p] == '(':
             child, p = parse_node(p)
             children.append(child)
+            p = _skip_junk(p)
         if p < length and raw[p] == ')':
             p += 1
         else:
@@ -139,32 +156,107 @@ def _tokenize(raw: str) -> Optional[list]:
         return None
 
 
-def _find_child(node: dict, header_prefix: str) -> Optional[dict]:
+# Confirmed against a real captured P6 XER export (Project Barn): every
+# keyword AND every purely-numeric index in clndr_data carries a leading
+# "<digits>||" marker ScheduleIQ had never seen before this audit —
+# "0||CalendarData", "0||DaysOfWeek", "0||1" (a day index), etc. Stripped
+# before any header comparison, never compared against raw.
+_NUMERIC_PREFIX_RE = re.compile(r'^\d*\|\|')
+
+
+def _clean_header(header: Optional[str]) -> str:
+    return _NUMERIC_PREFIX_RE.sub('', header or '').strip()
+
+
+def _is_wrapped_pair(children: List[dict]) -> bool:
+    """The actual signal that distinguishes the WRAPPED convention
+    (confirmed real, Project Barn) from the FLAT one (never confirmed
+    against a real export, but this decoder's original design assumed
+    it) — NOT merely "exactly 2 children", which both conventions can
+    produce coincidentally (e.g. CalendarData's own two top-level
+    blocks DaysOfWeek+Exceptions is "2 children" under the flat
+    convention too). The real tell: WRAPPED's first child is always an
+    ANONYMOUS args-placeholder with an EMPTY (cleaned) header, because
+    the useful information lives either in the node's OWN header (a
+    day index) or isn't needed at all — a FLAT convention's first
+    child is always something with a real header (a keyword like
+    "DaysOfWeek", or an actual argument digit like "2"), never empty."""
+    return (
+        len(children) == 2
+        and isinstance(children[0], dict) and not _clean_header(children[0].get('header', ''))
+        and isinstance(children[1], dict)
+    )
+
+
+def _real_children(node: Optional[dict]) -> List[dict]:
+    """The effective child list of a node, aware of BOTH conventions
+    this codebase has now actually seen in real P6 exports:
+      - WRAPPED (confirmed real, Project Barn): "Node(args)(children)"
+        tokenizes as exactly 2 children per _is_wrapped_pair's own
+        signal — children[1] is itself a node whose OWN children are
+        the real items (an artifact of clndr_data always
+        parenthesizing a sibling list as one extra group). This function
+        returns children[1]'s children in that case.
+      - FLAT (never confirmed against a real export, but this decoder's
+        original design assumed it, so still supported as a fallback):
+        a node's children ARE the real items directly.
+    Deliberately a fallback, not a guess: if the wrapped interpretation
+    doesn't apply, the flat one is tried before giving up — this
+    decoder would rather try both known conventions than report 'none'
+    on a real file that happens to use the untested one."""
+    if not node:
+        return []
+    children = node.get('children', [])
+    if _is_wrapped_pair(children):
+        return children[1].get('children', [])
+    return children
+
+
+def _primary_arg(node: Optional[dict]) -> Optional[str]:
+    """The single "argument" slot of a node — e.g. an Excp entry's date
+    is stored here as "d|<serial>", never in the node's own header (the
+    day/sequence index is in the header instead; see module docstring)."""
     if not node:
         return None
-    for child in node.get('children', []):
-        if isinstance(child, dict) and child.get('header', '').startswith(header_prefix):
+    children = node.get('children', [])
+    if not children:
+        return None
+    return _clean_header(children[0].get('header', ''))
+
+
+def _find_named_child(node: Optional[dict], name: str) -> Optional[dict]:
+    for child in _real_children(node):
+        if isinstance(child, dict) and _clean_header(child.get('header', '')) == name:
             return child
     return None
 
 
-def _node_arg(node: dict) -> Optional[str]:
-    """Returns the header string of a node's first child — the tokenizer's
-    representation of a node's parenthesized "argument", e.g. for
-    "(Day(2)(Shift(1)))" the Day node's first child has header '2'."""
-    children = node.get('children', [])
-    if not children:
-        return None
-    return children[0].get('header', '')
-
-
-def _find_all_children(node: dict, header_prefix: str) -> List[dict]:
+def _has_nested_content(node: Optional[dict]) -> bool:
+    """True when a Day/Excp node carries actual shift data — the ONLY
+    reliable working/non-working signal, confirmed against real
+    Day AND Excp entries (which, unlike _is_wrapped_pair's structural-
+    lookup use case, do NOT need a "child[0] is empty" gate: a Day
+    node's child[0] is empty, but an Excp node's child[0] holds the
+    actual date — "d|<serial>" — so gating on it would wrongly treat
+    every Excp entry as the untested flat convention. Confirmed by
+    test this simpler rule is correct for all four real/synthetic
+    combinations (Day/Excp, working/non-working) on its own):
+      - Exactly 2 children, second one a dict: check WHETHER THAT
+        SECOND CHILD has any children of its own — present under
+        BOTH conventions when there's real shift data (a wrapper
+        with nested shifts under the real convention; the literal
+        "Shift(1)" node, itself with a nested "(1)", under the
+        untested flat one).
+      - Otherwise (exactly 1 child — just the day/date argument,
+        no shift child at all): never working, under either
+        convention.
+    """
     if not node:
-        return []
-    return [
-        c for c in node.get('children', [])
-        if isinstance(c, dict) and c.get('header', '').startswith(header_prefix)
-    ]
+        return False
+    children = node.get('children', [])
+    if len(children) == 2 and isinstance(children[1], dict):
+        return bool(children[1].get('children'))
+    return len(children) > 1
 
 
 # P6 numbers weekdays 1=Sunday..7=Saturday internally; ScheduleIQ (and Python's
@@ -198,26 +290,41 @@ def decode_calendar_data(raw: Optional[str]) -> Dict[str, Any]:
             'warnings': ['clndr_data did not parse as a balanced-parenthesis structure.'],
         }
 
-    calendar_data_node = _find_child(tree, 'CalendarData') or tree
-    days_node = _find_child(calendar_data_node, 'DaysOfWeek')
-    exceptions_node = _find_child(calendar_data_node, 'Exceptions')
+    # Confirmed real (Project Barn): the tokenized ROOT node already IS
+    # "CalendarData" itself (header "0||CalendarData") — no extra lookup
+    # needed. Kept as a fallback for a hypothetical export that nests it
+    # one level deeper, which has never actually been observed.
+    calendar_data_node = tree if _clean_header(tree.get('header', '')) == 'CalendarData' else (_find_named_child(tree, 'CalendarData') or tree)
+    days_node = _find_named_child(calendar_data_node, 'DaysOfWeek')
+    exceptions_node = _find_named_child(calendar_data_node, 'Exceptions')
 
     standard_workweek: Optional[Dict[int, bool]] = None
     if days_node:
         standard_workweek = {}
-        day_nodes = _find_all_children(days_node, 'Day')
-        for dn in day_nodes:
-            # The tokenizer splits "(Day(2)(Shift(1)))" into a 'Day' node
-            # whose FIRST child is the "(2)" argument node (its header holds
-            # the digit) and whose remaining children are the working shifts.
-            arg = _node_arg(dn)
-            if arg is None or not arg.isdigit():
+        for dn in _real_children(days_node):
+            header_clean = _clean_header(dn.get('header', ''))
+            if header_clean.isdigit():
+                # Confirmed real format: the day-of-week index IS the
+                # child's own header — there is no separate "Day" keyword
+                # per entry (unlike the untested flat convention below).
+                day_arg = header_clean
+            elif header_clean == 'Day':
+                # Untested flat convention this decoder originally assumed:
+                # "Day(<n>)(shifts...)" — the digit is a primary argument.
+                day_arg = _primary_arg(dn)
+            else:
                 continue
-            p6_day = int(arg)
+            if day_arg is None or not day_arg.isdigit():
+                continue
+            p6_day = int(day_arg)
             iso_day = _P6_DAY_TO_ISO.get(p6_day)
             if iso_day is None:
                 continue
-            standard_workweek[iso_day] = len(dn.get('children', [])) > 1
+            # A Day node always has the same 2-slot shape whether or not
+            # it has shift data (see _real_children's own docstring) —
+            # "has nested content" is the only reliable working/non-
+            # working signal, never a raw child COUNT.
+            standard_workweek[iso_day] = _has_nested_content(dn)
         if len(standard_workweek) < 7:
             warnings.append(
                 f'Only {len(standard_workweek)} of 7 weekdays were found in DaysOfWeek — '
@@ -228,17 +335,26 @@ def decode_calendar_data(raw: Optional[str]) -> Dict[str, Any]:
 
     exceptions: List[Dict[str, Any]] = []
     if exceptions_node:
-        excp_nodes = _find_all_children(exceptions_node, 'Excp')
         unparsed = 0
-        for en in excp_nodes:
-            arg = _node_arg(en)
-            d = _p6_serial_to_date(arg) if arg is not None else None
+        for en in _real_children(exceptions_node):
+            header_clean = _clean_header(en.get('header', ''))
+            if not (header_clean.isdigit() or header_clean == 'Excp'):
+                continue
+            arg = _primary_arg(en)
+            if arg is None:
+                unparsed += 1
+                continue
+            # Confirmed real format: the exception date is stored as
+            # "d|<serial>", not a bare serial number — stripped here,
+            # never silently assumed to already be a plain integer.
+            date_str = arg[2:] if arg.startswith('d|') else arg
+            d = _p6_serial_to_date(date_str)
             if d is None:
                 unparsed += 1
                 continue
             exceptions.append({
                 'date': d.isoformat(),
-                'isWorkingDay': len(en.get('children', [])) > 1,
+                'isWorkingDay': _has_nested_content(en),
             })
         if unparsed:
             warnings.append(f'{unparsed} exception entr{"y" if unparsed == 1 else "ies"} could not be decoded.')
@@ -258,6 +374,17 @@ def decode_calendar_data(raw: Optional[str]) -> Dict[str, Any]:
         'exceptions': exceptions,
         'warnings': warnings,
     }
+
+
+@functools.lru_cache(maxsize=2048)
+def _cached_decode_calendar_data(raw_definition: str) -> Dict[str, Any]:
+    """Process-local memoization of decode_calendar_data, keyed on the
+    raw text itself — used by CalendarDefinition.from_effective() for
+    calendar rows imported before the decoder fix (has_detailed_
+    definition=False). Safe because raw_definition is immutable once a
+    Calendar row is persisted; two different rows with identical raw
+    bytes correctly share one cache entry."""
+    return decode_calendar_data(raw_definition)
 
 
 # ── Calendar service ─────────────────────────────────────────────────────
@@ -302,6 +429,40 @@ class CalendarDefinition:
         except (TypeError, ValueError):
             return None
         return cls(normalized, exceptions or [])
+
+    @classmethod
+    def from_effective(
+        cls,
+        has_detailed_definition: bool,
+        standard_workweek: Optional[Dict[Any, bool]],
+        exceptions: Optional[List[dict]],
+        raw_definition: Optional[str],
+    ) -> Optional['CalendarDefinition']:
+        """Historical calendar compatibility layer (ScheduleIQ 2.0 Phase
+        3C). Prefers the already-stored, already-decoded fields — the
+        fast path every import taken AFTER decode_calendar_data's
+        tokenizer/structural fix already uses (has_detailed_definition
+        is set correctly at import time now). Only when those are
+        unavailable (has_detailed_definition=False — every calendar
+        imported BEFORE that fix) does this fall back to decoding
+        raw_definition on the fly, through a process-local cache keyed
+        on the raw text itself (immutable once imported — the same row
+        is never re-saved with different raw_definition content, so
+        there is no cache-staleness risk) so repeated requests for the
+        same calendar never re-run the parser.
+
+        This NEVER writes to the Calendar row — it is a read-time
+        compatibility layer only, never a backfill. `from_stored` keeps
+        its own original behavior unchanged and remains directly usable
+        wherever only the persisted fields matter (e.g. distinguishing
+        stored metadata from this function's effective coverage)."""
+        stored = cls.from_stored(standard_workweek, exceptions, has_detailed_definition)
+        if stored is not None:
+            return stored
+        if not raw_definition:
+            return None
+        decoded = _cached_decode_calendar_data(raw_definition)
+        return cls.from_decoded(decoded)
 
     def is_working_day(self, d: date) -> bool:
         if d in self.exceptions:

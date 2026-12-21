@@ -49,7 +49,7 @@ from .milestones import build_milestone_report, upcoming_within_horizon
 from .ai_context import build_ai_context, classify_focus
 from .ai import get_provider
 from .ai.prompts import build_chat_system_prompt, build_review_system_prompt
-from .recovery_engine import run_scenario
+from .recovery_engine import run_scenario, compute_control_run, compare_recovery_scenarios
 from . import risk_register
 from . import driving_chain
 from . import activity_analysis
@@ -107,21 +107,89 @@ def _effective_data_date(schedule_version):
 def _calendars_for(*schedule_uploads):
     """Builds a calendarId -> CalendarDefinition map from one or more
     ScheduleUpload objects' persisted Calendar rows, for passing into
-    compare_schedules() as its optional working-day-aware `calendars` arg.
-    Only rows with has_detailed_definition True yield an entry — everything
-    else is deliberately omitted so compare_schedules() reports
-    'unavailable' rather than guessing."""
+    every calendar-aware engine (compare_schedules, recovery_engine,
+    activity analysis, risk intelligence, etc.) as their optional
+    working-day-aware `calendars` arg — the SINGLE place this mapping is
+    built, so every caller sees the same calendar interpretation.
+
+    Historical calendar compatibility (ScheduleIQ 2.0 Phase 3C): uses
+    CalendarDefinition.from_effective(), which prefers the row's own
+    already-decoded has_detailed_definition/standard_workweek/exceptions
+    fields (the fast path every import already takes since the decoder's
+    tokenizer/structural fix) and falls back to decoding raw_definition
+    on the fly — cached, never persisted back onto the row — ONLY for
+    calendars imported before that fix. Original Calendar rows, their
+    raw_definition, and every historical schedule/baseline are never
+    modified; see _calendar_coverage_summary_for() for the stored-vs-
+    effective distinction this intentionally does NOT fabricate away."""
     calendars = {}
     for su in schedule_uploads:
         if not su:
             continue
         for cal in su.calendars.all():
-            cal_def = CalendarDefinition.from_stored(
-                cal.standard_workweek, cal.exceptions, cal.has_detailed_definition
+            cal_def = CalendarDefinition.from_effective(
+                cal.has_detailed_definition, cal.standard_workweek, cal.exceptions, cal.raw_definition,
             )
             if cal_def is not None:
                 calendars[cal.calendar_id] = cal_def
     return calendars
+
+
+def _calendar_coverage_summary_for(*schedule_uploads):
+    """Phase 3C — explicitly distinguishes STORED calendar metadata
+    (has_detailed_definition, set at import time) from EFFECTIVE decoded
+    coverage (what _calendars_for() above actually manages to resolve,
+    including the runtime-decode fallback) — never conflating "the
+    stored flag says detailed" with "a working calendar is actually
+    available for CPM math", since the whole point of the Phase 3C
+    compatibility layer is that those two can now legitimately differ."""
+    distinct_calendar_rows = {}
+    for su in schedule_uploads:
+        if not su:
+            continue
+        for cal in su.calendars.all():
+            distinct_calendar_rows[cal.calendar_id] = cal
+    stored_detailed_count = sum(1 for cal in distinct_calendar_rows.values() if cal.has_detailed_definition)
+    effective_count = 0
+    runtime_decoded_count = 0
+    for cal in distinct_calendar_rows.values():
+        cal_def = CalendarDefinition.from_effective(
+            cal.has_detailed_definition, cal.standard_workweek, cal.exceptions, cal.raw_definition,
+        )
+        if cal_def is not None:
+            effective_count += 1
+            if not cal.has_detailed_definition:
+                runtime_decoded_count += 1
+    return {
+        'totalCalendars': len(distinct_calendar_rows),
+        'storedDetailedDefinitionCount': stored_detailed_count,
+        'effectiveDecodedDefinitionCount': effective_count,
+        'runtimeDecodedCount': runtime_decoded_count,
+    }
+
+
+def _designated_contractual_completion_date(project, version):
+    """Phase 3C item 3 — the project's explicitly DESIGNATED Contractual
+    Completion milestone (a MilestoneDefinition row curated by a
+    scheduler, never guessed), resolved against ONE specific version.
+    Deliberately separate from "latest network finish across every
+    activity" (compute_control_run's own importedProjectFinish/
+    forecastFinish) — those two dates can legitimately differ, as the
+    real Project Barn data does (the network's latest activity isn't
+    the designated completion milestone), and presenting one as the
+    other would misrepresent which date the contract actually cares
+    about. Returns None (never a guess) when no such milestone is
+    designated or it can't be resolved against this version."""
+    from .models import MilestoneDefinition
+
+    contractual = MilestoneDefinition.objects.filter(project=project, milestone_category='CONTRACTUAL_COMPLETION').first()
+    if not contractual or not version:
+        return None
+    by_id = {(a.get('code') or a.get('id') or ''): a for a in version.activities_json}
+    act = by_id.get(contractual.activity_id)
+    if not act:
+        return None
+    return parse_date(act.get('earlyFinish') or act.get('bFinish'))
 
 
 _WEEKDAY_ABBR = {1: 'Mon', 2: 'Tue', 3: 'Wed', 4: 'Thu', 5: 'Fri', 6: 'Sat', 7: 'Sun'}
@@ -5372,6 +5440,184 @@ def _recovery_tracking(project, scenario):
         'nextDataDate': _effective_data_date(current).isoformat() if _effective_data_date(current) else None,
         'milestoneComparisons': comparisons,
     }
+
+
+@require_role('VIEWER')
+@require_http_methods(['GET'])
+def project_recovery_control_run(request, pk):
+    """Phase 3 item 6 — the unmodified CPM control run for one schedule
+    version, compared against that version's OWN imported P6 dates.
+    Never recalculates anything a scenario would also need differently —
+    every RecoveryScenario built against this same version already
+    compares itself to exactly this control run internally."""
+    from .models import Project, ScheduleUpload
+
+    try:
+        project = Project.objects.get(pk=pk)
+    except Exception:
+        return error_response('Project not found', status=404)
+
+    version_id = request.GET.get('scheduleUploadId')
+    if not version_id:
+        return error_response('scheduleUploadId is required.', status=400)
+    version = ScheduleUpload.objects.filter(pk=version_id, project=project, is_deleted=False).first()
+    if not version:
+        return error_response('scheduleUploadId was not found on this project.', status=404)
+
+    data_date = _effective_data_date(version)
+    if not data_date:
+        return error_response('This version has no usable Data Date — a control run cannot be calculated.', status=400)
+    calendars = _calendars_for(version)
+    calendar_record_coverage = _calendar_coverage_summary_for(version)
+
+    try:
+        result = compute_control_run(version.activities_json, data_date, calendars)
+    except Exception as exc:
+        import traceback
+        return error_response(f'Control run failed: {exc} | {traceback.format_exc()[-600:]}', status=500)
+
+    # Phase 3C item 3 — "importedProjectFinish" above is the latest
+    # network finish across EVERY activity, never the project's
+    # designated Contractual Completion milestone; the real Project
+    # Barn version's own -11 day gap between those two is exactly why
+    # this must be surfaced as its own, separately labeled field rather
+    # than left for the UI to assume they're the same date.
+    contractual_completion_date = _designated_contractual_completion_date(project, version)
+
+    return JsonResponse({
+        'projectId': str(project.id), 'scheduleUploadId': str(version.id),
+        'sourceVersionLabel': version.version_label or version.original_filename,
+        'available': True, 'calendarRecordCoverage': calendar_record_coverage,
+        'contractualCompletionDate': contractual_completion_date.isoformat() if contractual_completion_date else None,
+        **result,
+    })
+
+
+@require_role('VIEWER')
+@require_http_methods(['GET'])
+def project_recovery_scenarios_compare(request, pk):
+    """Phase 3 item 10 — thin comparison over already-persisted scenario
+    results (see recovery_engine.compare_recovery_scenarios's own
+    docstring: nothing here recalculates a CPM pass)."""
+    from .models import Project, RecoveryScenario, ScheduleUpload
+
+    try:
+        project = Project.objects.get(pk=pk)
+    except Exception:
+        return error_response('Project not found', status=404)
+
+    ids_param = request.GET.get('scenarioIds')
+    if not ids_param:
+        return error_response('scenarioIds is required (comma-separated scenario ids).', status=400)
+    scenario_ids = [s.strip() for s in ids_param.split(',') if s.strip()]
+
+    scenarios = list(RecoveryScenario.objects.filter(pk__in=scenario_ids, project=project))
+    found_ids = {str(s.id) for s in scenarios}
+    missing = [sid for sid in scenario_ids if sid not in found_ids]
+    if missing:
+        return error_response(f'Scenario(s) not found on this project: {missing}', status=404)
+
+    imported_project_finish = None
+    if scenarios:
+        version = scenarios[0].schedule_upload
+        imported_finishes = [d for d in (parse_date(a.get('earlyFinish')) for a in version.activities_json) if d]
+        imported_project_finish = max(imported_finishes) if imported_finishes else None
+
+    contractual_completion_date = _designated_contractual_completion_date(project, scenarios[0].schedule_upload if scenarios else None)
+
+    summaries = [{
+        'id': str(s.id), 'name': s.name, 'scheduleUploadId': str(s.schedule_upload_id), 'result': s.result or {},
+    } for s in scenarios]
+
+    try:
+        result = compare_recovery_scenarios(summaries, imported_project_finish, contractual_completion_date)
+    except Exception as exc:
+        import traceback
+        return error_response(f'Scenario comparison failed: {exc} | {traceback.format_exc()[-600:]}', status=500)
+
+    return JsonResponse({'projectId': str(project.id), **result})
+
+
+@require_role('VIEWER')
+@require_http_methods(['GET'])
+def project_recovery_scenario_export(request, pk, scenario_id):
+    """Phase 3B item 5 — Excel export of ONE already-calculated scenario.
+    Reuses the exact persisted `scenario.result`/`scenario.assumptions`
+    (never recalculates)."""
+    from .models import Project, RecoveryScenario
+    from .recovery_export import generate_scenario_excel
+
+    try:
+        project = Project.objects.get(pk=pk)
+    except Exception:
+        return error_response('Project not found', status=404)
+
+    scenario = RecoveryScenario.objects.filter(pk=scenario_id, project=project).first()
+    if not scenario:
+        return error_response('Recovery scenario not found', status=404)
+
+    try:
+        xlsx_bytes = generate_scenario_excel(
+            scenario.name, project.name,
+            scenario.schedule_upload.version_label or scenario.schedule_upload.original_filename,
+            scenario.assumptions, scenario.result or {},
+        )
+    except Exception as exc:
+        import traceback
+        return error_response(f'Excel export error: {exc} | {traceback.format_exc()[-600:]}', status=500)
+
+    response = HttpResponse(xlsx_bytes, content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+    response['Content-Disposition'] = f'attachment; filename="{project.name}_{scenario.name}_recovery_scenario.xlsx"'.replace(' ', '_')
+    return response
+
+
+@require_role('VIEWER')
+@require_http_methods(['GET'])
+def project_recovery_scenarios_compare_export(request, pk):
+    """Phase 3B item 5 — Excel export of a scenario comparison. Reuses
+    the exact same compare_recovery_scenarios() call the JSON endpoint
+    already makes — never a second, divergent calculation."""
+    from .models import Project, RecoveryScenario
+    from .recovery_export import generate_scenario_comparison_excel
+
+    try:
+        project = Project.objects.get(pk=pk)
+    except Exception:
+        return error_response('Project not found', status=404)
+
+    ids_param = request.GET.get('scenarioIds')
+    if not ids_param:
+        return error_response('scenarioIds is required (comma-separated scenario ids).', status=400)
+    scenario_ids = [s.strip() for s in ids_param.split(',') if s.strip()]
+
+    scenarios = list(RecoveryScenario.objects.filter(pk__in=scenario_ids, project=project))
+    found_ids = {str(s.id) for s in scenarios}
+    missing = [sid for sid in scenario_ids if sid not in found_ids]
+    if missing:
+        return error_response(f'Scenario(s) not found on this project: {missing}', status=404)
+
+    imported_project_finish = None
+    if scenarios:
+        version = scenarios[0].schedule_upload
+        imported_finishes = [d for d in (parse_date(a.get('earlyFinish')) for a in version.activities_json) if d]
+        imported_project_finish = max(imported_finishes) if imported_finishes else None
+
+    contractual_completion_date = _designated_contractual_completion_date(project, scenarios[0].schedule_upload if scenarios else None)
+
+    summaries = [{
+        'id': str(s.id), 'name': s.name, 'scheduleUploadId': str(s.schedule_upload_id), 'result': s.result or {},
+    } for s in scenarios]
+
+    try:
+        comparison = compare_recovery_scenarios(summaries, imported_project_finish, contractual_completion_date)
+        xlsx_bytes = generate_scenario_comparison_excel(comparison, project.name)
+    except Exception as exc:
+        import traceback
+        return error_response(f'Excel export error: {exc} | {traceback.format_exc()[-600:]}', status=500)
+
+    response = HttpResponse(xlsx_bytes, content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+    response['Content-Disposition'] = f'attachment; filename="{project.name}_recovery_scenario_comparison.xlsx"'.replace(' ', '_')
+    return response
 
 
 # ─────────────────────────────────────────────────────────────────────────────

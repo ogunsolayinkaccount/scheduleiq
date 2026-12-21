@@ -76,7 +76,7 @@ export const NAV_GROUPS: NavGroup[] = [
     id: "intelligence", label: "Intelligence",
     items: [
       { id: "timeMachine", label: "Project Time Machine", view: "timeMachine" },
-      { id: "recoverySimulator", label: "Recovery Simulator", view: "", comingSoon: true },
+      { id: "recoverySimulator", label: "Recovery Simulator", view: "recoverySimulator" },
       { id: "delayRadar", label: "Predictive Delay Radar", view: "", comingSoon: true },
       { id: "aiCopilot", label: "AI Copilot", view: "", comingSoon: true },
       { id: "decisionMemory", label: "Decision Memory", view: "", comingSoon: true },

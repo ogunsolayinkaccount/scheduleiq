@@ -123,6 +123,40 @@ class CalendarDefinitionFromDecodedTests(SimpleTestCase):
         self.assertIsNotNone(cal)
 
 
+class CalendarDefinitionFromEffectiveTests(SimpleTestCase):
+    """Phase 3C — historical calendar compatibility layer. Prefers
+    already-stored fields; falls back to decoding raw_definition on the
+    fly ONLY when has_detailed_definition is False, and never when
+    raw_definition is itself unavailable (never fabricates a calendar)."""
+
+    def test_prefers_already_stored_fields_when_detailed_definition_flag_is_true(self):
+        cal = CalendarDefinition.from_effective(
+            True, {'1': True, '2': True, '3': True, '4': True, '5': True, '6': False, '7': False}, [],
+            raw_definition='garbage — must never be consulted',
+        )
+        self.assertIsNotNone(cal)
+        self.assertTrue(cal.is_working_day(date(2026, 1, 5)))  # Monday
+
+    def test_falls_back_to_decoding_raw_definition_when_flag_is_false(self):
+        cal = CalendarDefinition.from_effective(False, {}, [], raw_definition=STANDARD_5_DAY)
+        self.assertIsNotNone(cal)
+        self.assertTrue(cal.is_working_day(date(2026, 1, 5)))   # Monday — working
+        self.assertFalse(cal.is_working_day(date(2026, 1, 3)))  # Saturday — not working
+
+    def test_never_fabricates_a_calendar_when_raw_definition_is_also_unavailable(self):
+        cal = CalendarDefinition.from_effective(False, {}, [], raw_definition=None)
+        self.assertIsNone(cal)
+
+    def test_never_fabricates_a_calendar_when_raw_definition_does_not_decode(self):
+        cal = CalendarDefinition.from_effective(False, {}, [], raw_definition='not clndr_data at all')
+        self.assertIsNone(cal)
+
+    def test_runtime_decode_is_cached_and_returns_an_equivalent_result_on_repeat_calls(self):
+        cal1 = CalendarDefinition.from_effective(False, {}, [], raw_definition=SIX_DAY)
+        cal2 = CalendarDefinition.from_effective(False, {}, [], raw_definition=SIX_DAY)
+        self.assertEqual(cal1.standard_workweek, cal2.standard_workweek)
+
+
 class IsWorkingDayTests(SimpleTestCase):
     def setUp(self):
         self.std5 = CalendarDefinition.from_decoded(decode_calendar_data(STANDARD_5_DAY))

@@ -2,12 +2,14 @@
 // authenticated landing page: an executive overview (real numbers from
 // the existing field-dashboard-summary/schedule-quality-gate endpoints —
 // nothing here recalculates anything) plus navigation cards into the
-// eight planned modules. Only Schedule Quality, Critical Path, and Field
-// & Manpower are real today — all three are existing panels inside the
-// Field Dashboard, opened here with a deep-link hint to land already
-// expanded. Every other card is explicitly "Coming Soon" with no
-// placeholder numbers, per the ScheduleIQ 2.0 directive's own rule: never
-// present a future module as if it already has verified data behind it.
+// eight planned modules. Schedule Quality, Critical Path, and Field &
+// Manpower are existing panels inside the Field Dashboard, opened here
+// with a deep-link hint to land already expanded; Time Machine and
+// Recovery Simulator are their own dedicated pages (Phase 2D and Phase
+// 3B respectively). Every remaining card is explicitly "Coming Soon"
+// with no placeholder numbers, per the ScheduleIQ 2.0 directive's own
+// rule: never present a future module as if it already has verified
+// data behind it.
 import { useEffect, useState, type ReactNode } from "react";
 import { sfetch } from "./projectScope";
 import { formatDataDate, versionSelectLabel } from "./dateFormat";
@@ -68,8 +70,8 @@ const MODULES: ModuleCard[] = [
     description: "Weekly field reports, manpower, and production tracking against forecast." },
   { id: "timeMachine", title: "Time Machine", status: "live", navView: "timeMachine",
     description: "Compare any two schedule versions — movement, criticality transitions, milestone evolution, evidence." },
-  { id: "recoverySimulator", title: "Recovery Simulator", status: "comingSoon",
-    description: "What-if recovery scenarios on a deterministic CPM engine, without touching the official schedule." },
+  { id: "recoverySimulator", title: "Recovery Simulator", status: "live", navView: "recoverySimulator",
+    description: "What-if recovery scenarios on a ScheduleIQ Scenario Calculation CPM engine, without touching the official schedule. Limited-confidence results are clearly disclosed." },
   { id: "delayRadar", title: "Delay Radar", status: "comingSoon",
     description: "Early-warning indicators from float consumption, update history, and field productivity." },
   { id: "aiCopilot", title: "AI Copilot", status: "comingSoon",
