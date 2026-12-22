@@ -48,9 +48,9 @@ const CONSTRAINT_TYPES = [
 
 // ─── Context: project + ONE source schedule version ───────────────────────
 
-function useRecoveryContext() {
+function useRecoveryContext(initialProjectId?: string, initialVersionId?: string) {
   const [projects, setProjects] = useState<any[]>([]);
-  const [projectId, setProjectId] = useState("");
+  const [projectId, setProjectId] = useState(initialProjectId || "");
   const [versions, setVersions] = useState<any[]>([]);
   const [versionId, setVersionId] = useState("");
 
@@ -65,8 +65,13 @@ function useRecoveryContext() {
       if (cancelled) return;
       const vs = d.versions || [];
       setVersions(vs);
+      // A cross-module navigation (Phase 4C item 6) may request a
+      // specific source version — honored only when it genuinely exists
+      // on this project; otherwise falls back to the same CURRENT/first
+      // default a direct visit gets, never a silent substitution.
+      const requested = projectId === initialProjectId && initialVersionId && vs.some((v: any) => v.id === initialVersionId) ? initialVersionId : null;
       const current = vs.find((v: any) => v.role === "CURRENT");
-      setVersionId(current?.id || vs[0]?.id || "");
+      setVersionId(requested || current?.id || vs[0]?.id || "");
     }).catch(() => { if (!cancelled) setVersions([]); });
     return () => { cancelled = true; };
   }, [projectId]);
@@ -214,9 +219,9 @@ const TABS: { key: Tab; label: string }[] = [
   { key: "compare", label: "Scenario Comparison" },
 ];
 
-export default function RecoverySimulator() {
+export default function RecoverySimulator({ initialProjectId, initialVersionId }: { initialProjectId?: string; initialVersionId?: string } = {}) {
   const { tokens: C, mode } = useTheme();
-  const ctx = useRecoveryContext();
+  const ctx = useRecoveryContext(initialProjectId, initialVersionId);
   const [tab, setTab] = useState<Tab>("overview");
   const { data: controlRun, loading: controlRunLoading, error: controlRunError } = useControlRun(ctx.projectId, ctx.versionId);
   const { scenarios, loading: scenariosLoading, reload: reloadScenarios } = useScenarios(ctx.projectId);
@@ -678,7 +683,7 @@ function ScenarioComparisonChart({ C, rows, bestScenarioId }: { C: ThemeTokens; 
             const d = payload[0].payload;
             return (
               <div style={{ background: C.card, border: `1px solid ${C.border}`, borderRadius: 8, padding: "8px 12px", fontSize: 11 }}>
-                <div style={{ fontWeight: 700, marginBottom: 4 }}>{d.label}{d.isBest && <span style={{ marginLeft: 6, color: C.gold }}>★ BEST</span>}</div>
+                <div style={{ fontWeight: 700, marginBottom: 4 }}>{d.label}{d.isBest && <span style={{ marginLeft: 6, color: C.gold }} title="Most modeled recovery — not a definitive recommendation">★ MOST RECOVERY</span>}</div>
                 <div>Recovery vs. control: <strong>{d.recoveryDays}d</strong></div>
               </div>
             );
@@ -723,6 +728,16 @@ function ScenarioComparisonTab({ C, projectId, scenarios, compareIds, setCompare
       {loading && <div style={{ color: C.gold, padding: 12 }}>Comparing…</div>}
       {error && <div style={{ color: C.criticalOnly, padding: 12 }}>{error}</div>}
       {result && !result.available && <div style={{ color: C.amber, padding: 12 }}>{result.reason}</div>}
+      {result && result.available && result.recommendationsSuppressed && (
+        <div style={{ background: `${C.criticalOnly}18`, border: `1.5px solid ${C.criticalOnly}70`, borderRadius: 8, padding: "9px 14px", marginBottom: 14, fontSize: 12, fontWeight: 700, color: C.criticalOnly }}>
+          No recommendation available — {result.recommendationCaveat}
+        </div>
+      )}
+      {result && result.available && !result.recommendationsSuppressed && result.recommendationCaveat && (
+        <div style={{ background: `${C.amber}18`, border: `1px solid ${C.amber}60`, borderRadius: 8, padding: "9px 14px", marginBottom: 14, fontSize: 12, color: C.text }}>
+          ⚠ {result.recommendationCaveat}
+        </div>
+      )}
       {result && result.available && <ScenarioComparisonChart C={C} rows={result.rows} bestScenarioId={result.bestScenarioId} />}
       {result && result.available && (
         <div style={{ border: `1px solid ${C.border}`, borderRadius: 10, overflow: "hidden", overflowX: "auto" }}>
@@ -735,7 +750,7 @@ function ScenarioComparisonTab({ C, projectId, scenarios, compareIds, setCompare
             <tbody>
               {result.rows.map((r: any) => (
                 <tr key={r.scenarioId} style={{ borderBottom: `1px solid ${C.border}`, background: r.scenarioId === result.bestScenarioId ? `${C.gold}14` : "transparent" }}>
-                  <td style={{ padding: "6px 10px", fontWeight: 700, color: C.text, whiteSpace: "nowrap" }}>{r.scenarioName}{r.scenarioId === result.bestScenarioId && <span style={{ marginLeft: 6, fontSize: 9, color: C.gold }}>★ BEST</span>}</td>
+                  <td style={{ padding: "6px 10px", fontWeight: 700, color: C.text, whiteSpace: "nowrap" }}>{r.scenarioName}{r.scenarioId === result.bestScenarioId && <span style={{ marginLeft: 6, fontSize: 9, color: C.gold }} title="Most modeled recovery — not a definitive recommendation">★ MOST RECOVERY</span>}</td>
                   <td style={{ padding: "6px 10px", color: C.muted }}>{r.importedForecastFinish || "—"}</td>
                   <td style={{ padding: "6px 10px", color: C.muted }}>{r.controlForecastFinish || "—"}</td>
                   <td style={{ padding: "6px 10px", color: C.text }}>{r.scenarioForecastFinish || "—"}</td>

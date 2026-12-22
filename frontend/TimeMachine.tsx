@@ -50,7 +50,7 @@ function writeSavedSelection(projectId: string, referenceId: string, comparisonI
   try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ projectId, referenceId, comparisonId })); } catch { /* per-viewer convenience only */ }
 }
 
-function useTimeMachineContext() {
+function useTimeMachineContext(initialProjectId?: string) {
   const [projects, setProjects] = useState<any[]>([]);
   const [projectId, setProjectIdState] = useState("");
   const [versions, setVersions] = useState<any[]>([]);
@@ -64,6 +64,14 @@ function useTimeMachineContext() {
       setProjects(list);
       if (!restoredProject.current) {
         restoredProject.current = true;
+        // A cross-module navigation (Phase 4C item 6) takes priority over
+        // the last-remembered selection — but only when the requested
+        // project genuinely exists; otherwise falls back to the same
+        // saved-selection behavior a direct visit already gets.
+        if (initialProjectId && list.some((p: any) => p.id === initialProjectId)) {
+          setProjectIdState(initialProjectId);
+          return;
+        }
         const saved = readSavedSelection();
         if (saved.projectId && list.some((p: any) => p.id === saved.projectId)) {
           setProjectIdState(saved.projectId);
@@ -1005,10 +1013,16 @@ const TABS: { key: TimeMachineTab; label: string }[] = [
 // as Two-Version Comparison) rather than a multi-version START..END range.
 const PAIR_BASED_TABS: TimeMachineTab[] = ["comparison", "logicChanges", "calendarChanges", "wbsChanges"];
 
-export default function TimeMachine() {
+export default function TimeMachine({
+  initialProjectId, initialTab, initialActivityId, initialActivityName, initialMilestoneId, initialMilestoneName,
+}: {
+  initialProjectId?: string; initialTab?: TimeMachineTab;
+  initialActivityId?: string; initialActivityName?: string;
+  initialMilestoneId?: string; initialMilestoneName?: string;
+} = {}) {
   const { tokens: C, mode } = useTheme();
-  const ctx = useTimeMachineContext();
-  const [tab, setTab] = useState<TimeMachineTab>("comparison");
+  const ctx = useTimeMachineContext(initialProjectId);
+  const [tab, setTab] = useState<TimeMachineTab>(initialTab || "comparison");
   const { data: summary, loading: summaryLoading, error: summaryError } = useTimeMachineSummary(ctx.projectId, ctx.referenceId, ctx.comparisonId);
   const { rows: milestoneRows, loading: milestonesLoading } = useMilestoneEvolution(ctx.projectId, ctx.referenceId, ctx.comparisonId);
 
@@ -1038,8 +1052,22 @@ export default function TimeMachine() {
     });
   }, [selectedMilestones]);
 
-  const [selectedHistoryActivity, setSelectedHistoryActivity] = useState<{ id: string; name: string } | null>(null);
+  const [selectedHistoryActivity, setSelectedHistoryActivity] = useState<{ id: string; name: string } | null>(
+    initialActivityId ? { id: initialActivityId, name: initialActivityName || initialActivityId } : null,
+  );
   const { data: activityHistoryData, loading: activityHistoryLoading, error: activityHistoryError } = useActivityHistory(ctx.projectId, versionRange.startVersionId, versionRange.endVersionId, selectedHistoryActivity?.id || "");
+
+  // A cross-module navigation's own requested milestone (Phase 4C item
+  // 6) is applied once the project context resolves — never re-applied
+  // on a later re-render, so a user's own later milestone picks are
+  // never silently overwritten.
+  const appliedInitialMilestone = useRef(false);
+  useEffect(() => {
+    if (appliedInitialMilestone.current || !initialMilestoneId) return;
+    if (initialProjectId && ctx.projectId !== initialProjectId) return;
+    appliedInitialMilestone.current = true;
+    setSelectedMilestones([{ id: initialMilestoneId, name: initialMilestoneName || initialMilestoneId }]);
+  }, [ctx.projectId, initialMilestoneId, initialMilestoneName, initialProjectId]);
 
   const { data: relationshipData, loading: relationshipLoading, error: relationshipError } = useRelationshipChanges(ctx.projectId, ctx.referenceId, ctx.comparisonId);
   const { data: calendarChangesData, loading: calendarChangesLoading, error: calendarChangesError } = useCalendarChanges(ctx.projectId, ctx.referenceId, ctx.comparisonId);

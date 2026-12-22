@@ -227,6 +227,11 @@ def generate_scenario_comparison_excel(comparison: Dict[str, Any], project_name:
 
     header_row = _write_header(ws, project_name, 'Recovery Scenario Comparison', [
         f'Best Scenario: {next((r["scenarioName"] for r in comparison["rows"] if r["scenarioId"] == comparison.get("bestScenarioId")), "Unavailable")}',
+        # Phase 4 item 2 — never let "Best Scenario" stand alone. The
+        # caveat is always populated by compare_recovery_scenarios
+        # (hard-blocked / positive-recovery / no-recovery cases each get
+        # their own explicit text), so this line is never blank here.
+        comparison.get('recommendationCaveat') or '',
     ])
     rows = [
         [r['scenarioName'], r.get('importedForecastFinish'), r.get('controlForecastFinish'), r.get('scenarioForecastFinish'),

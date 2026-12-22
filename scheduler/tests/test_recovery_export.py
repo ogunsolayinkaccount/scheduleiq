@@ -132,6 +132,8 @@ class GenerateScenarioComparisonExcelTests(SimpleTestCase):
                  'newlyCriticalCount': 1, 'affectedActivityCount': 2},
             ],
             'disclaimer': 'Comparing scenarios does not recalculate anything.',
+            'recommendationsSuppressed': False,
+            'recommendationCaveat': 'A positive modeled-recovery figure alone never establishes a recommended scenario.',
         }
         comparison.update(overrides)
         return comparison
@@ -161,6 +163,24 @@ class GenerateScenarioComparisonExcelTests(SimpleTestCase):
         data_rows = [r for r in ws.iter_rows(min_row=header_idx + 1, values_only=True) if r[0]]
         best_flags = [r[-1] for r in data_rows]
         self.assertEqual(best_flags.count('Yes'), 1)
+
+    def test_recommendation_caveat_always_written_alongside_best_scenario(self):
+        # Phase 4 item 2 — "Best Scenario" must never stand alone in the
+        # exported workbook either.
+        xlsx = generate_scenario_comparison_excel(self._comparison(), 'Project Barn')
+        wb = load_workbook(BytesIO(xlsx))
+        values = [v for row in wb.active.iter_rows(values_only=True) for v in row if v]
+        self.assertTrue(any('never establishes a recommended scenario' in str(v) for v in values))
+
+    def test_recommendation_suppressed_caveat_written_when_control_run_hard_blocked(self):
+        comparison = self._comparison(
+            bestScenarioId=None, recommendationsSuppressed=True,
+            recommendationCaveat='no scenario can be presented as a recommendation of any kind.',
+        )
+        xlsx = generate_scenario_comparison_excel(comparison, 'Project Barn')
+        wb = load_workbook(BytesIO(xlsx))
+        values = [v for row in wb.active.iter_rows(values_only=True) for v in row if v]
+        self.assertTrue(any('no scenario can be presented as a recommendation' in str(v) for v in values))
 
     def test_no_best_scenario_writes_unavailable_never_a_wrong_name(self):
         # Phase 3C real-data finding: when every scenario ties at zero

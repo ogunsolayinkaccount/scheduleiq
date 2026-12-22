@@ -159,6 +159,13 @@ class ScenarioComparisonApiTests(TestCase):
         self.assertEqual(data['scenarioCount'], 2)
         # s2 reduced more (3.0 vs 8.0 -> larger cut) -> more recovery -> best
         self.assertEqual(data['bestScenarioId'], s2)
+        # Phase 4 item 2 — the real endpoint wires in the shared control
+        # run's own confidence, never bare: this fixture's clean chain
+        # reproduces its own imported dates exactly, so it's VALIDATED,
+        # but the caveat must still be present regardless of level.
+        self.assertFalse(data['recommendationsSuppressed'])
+        self.assertIsNotNone(data['recommendationCaveat'])
+        self.assertIn('never establishes a recommended scenario', data['recommendationCaveat'])
 
     def test_compare_scenarios_from_different_versions_rejected(self):
         s1 = self._create_scenario('A', 8.0, self.version)

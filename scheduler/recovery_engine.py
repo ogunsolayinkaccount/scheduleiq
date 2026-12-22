@@ -1531,6 +1531,7 @@ def compare_recovery_scenarios(
     scenarios: List[Dict[str, Any]],
     imported_project_finish: Optional[date] = None,
     contractual_completion_date: Optional[date] = None,
+    control_run_confidence: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Phase 3 item 10 — a THIN comparison layer over already-persisted
     RecoveryScenario results. `scenarios` is a list of plain dicts, each
@@ -1548,7 +1549,25 @@ def compare_recovery_scenarios(
     or with incompatible calculation settings would produce (Phase 3
     item 10's own explicit warning) — comparing across versions mixes
     two different relationship networks and Data Dates, which is
-    meaningless on one chart."""
+    meaningless on one chart.
+
+    `control_run_confidence` (Phase 4 item 2 — the narrow Phase 3
+    analytical safeguard correction) is the SHARED control run's own
+    confidence result (compute_control_run's return, or at minimum its
+    `overallConfidence`/`suppressDefinitiveRecoveryClaims` keys) for the
+    one version every compared scenario shares. LIMITED_CONFIDENCE_
+    SIMULATION is the expected, common case for real data — it does NOT
+    suppress `bestScenarioId` (limited-confidence results must remain
+    available for exploratory analysis) — but `bestScenarioId` is NEVER
+    presented bare: `recommendationCaveat` is always populated, making
+    explicit that a positive modeled-recovery figure alone never
+    establishes a "recommended" scenario. Only a HARD-BLOCKED control
+    run (`suppressDefinitiveRecoveryClaims=True` — circular logic or
+    network-affecting identity ambiguity) suppresses `bestScenarioId`
+    entirely, via `recommendationsSuppressed`. Omitting this argument
+    (e.g. existing callers/tests) keeps the prior behavior — Best is
+    still never crowned on a non-positive tie (the Phase 3C fix), and
+    `recommendationsSuppressed` is simply always False."""
     if not scenarios:
         return {'available': False, 'reason': 'No scenarios supplied.'}
 
@@ -1614,10 +1633,42 @@ def compare_recovery_scenarios(
         (r for r in rows if r['available'] and r['recoveryDaysAgainstControl'] is not None),
         key=lambda r: r['recoveryDaysAgainstControl'], reverse=True,
     )
-    best_scenario_id = ranked[0]['scenarioId'] if ranked and ranked[0]['recoveryDaysAgainstControl'] > 0 else None
+
+    # Phase 4 item 2 — only a HARD-BLOCKED control run (never a merely
+    # LIMITED one) suppresses bestScenarioId entirely; LIMITED confidence
+    # keeps it available for exploratory analysis, per the explicit
+    # requirement, but never bare — see recommendationCaveat below.
+    recommendations_suppressed = bool(control_run_confidence and control_run_confidence.get('suppressDefinitiveRecoveryClaims'))
+    overall_confidence_level = control_run_confidence.get('overallConfidence') if control_run_confidence else None
+
+    best_scenario_id = None
+    if not recommendations_suppressed and ranked and ranked[0]['recoveryDaysAgainstControl'] > 0:
+        best_scenario_id = ranked[0]['scenarioId']
+
+    if recommendations_suppressed:
+        recommendation_caveat = (
+            'The shared control run could not be calculated reliably (circular logic or an unresolved '
+            'duplicate-Activity-Code identity ambiguity affecting the relationship network) — no scenario '
+            'can be presented as a recommendation of any kind, regardless of its modeled recovery figure.'
+        )
+    elif best_scenario_id:
+        recommendation_caveat = (
+            f'"Best Scenario" reflects the most modeled recovery among those compared'
+            + (f', under {overall_confidence_level} confidence' if overall_confidence_level else '')
+            + '. A positive modeled-recovery figure alone never establishes a recommended scenario — review '
+            'each scenario\'s own warnings and side effects (including harmful ones) before acting on it.'
+        )
+    else:
+        recommendation_caveat = (
+            'No scenario shows a genuine positive recovery against the shared control run — none is presented '
+            'as best, and nothing here should be read as a recovery recommendation.'
+        )
 
     return {
         'available': True, 'scenarioCount': len(rows), 'rows': rows, 'bestScenarioId': best_scenario_id,
+        'recommendationsSuppressed': recommendations_suppressed,
+        'overallControlRunConfidence': overall_confidence_level,
+        'recommendationCaveat': recommendation_caveat,
         'disclaimer': (
             'Every figure above is read directly from each scenario\'s own already-computed ScheduleIQ '
             'Scenario Calculation result — comparing them does not recalculate anything.'

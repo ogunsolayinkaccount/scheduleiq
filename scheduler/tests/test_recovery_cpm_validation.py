@@ -1076,6 +1076,64 @@ class CompareRecoveryScenariosTests(SimpleTestCase):
         ])
         self.assertEqual(result['bestScenarioId'], 's3')
 
+    def test_best_scenario_never_presented_without_a_caveat(self):
+        # Phase 4 item 2 — a bare "best" was the complaint: positive
+        # recovery alone must never read as a definitive recommendation.
+        result = compare_recovery_scenarios([
+            _scenario_summary('s1', 'Genuine Improvement', 'v1', {'recoveryDays': 4, 'available': True}),
+        ])
+        self.assertEqual(result['bestScenarioId'], 's1')
+        self.assertIsNotNone(result['recommendationCaveat'])
+        self.assertIn('never establishes a recommended scenario', result['recommendationCaveat'])
+
+    def test_limited_confidence_still_allows_a_best_scenario_for_exploratory_analysis(self):
+        # Explicit requirement: limited-confidence results remain
+        # available for exploratory analysis — LIMITED must never
+        # suppress bestScenarioId the way a hard block does.
+        result = compare_recovery_scenarios(
+            [_scenario_summary('s1', 'Genuine Improvement', 'v1', {'recoveryDays': 4, 'available': True})],
+            control_run_confidence={'overallConfidence': CONFIDENCE_LIMITED, 'suppressDefinitiveRecoveryClaims': False},
+        )
+        self.assertEqual(result['bestScenarioId'], 's1')
+        self.assertFalse(result['recommendationsSuppressed'])
+        self.assertEqual(result['overallControlRunConfidence'], CONFIDENCE_LIMITED)
+        self.assertIn(CONFIDENCE_LIMITED, result['recommendationCaveat'])
+
+    def test_hard_blocked_control_run_suppresses_best_scenario_even_with_positive_recovery(self):
+        result = compare_recovery_scenarios(
+            [_scenario_summary('s1', 'Genuine Improvement', 'v1', {'recoveryDays': 4, 'available': True})],
+            control_run_confidence={'overallConfidence': CONFIDENCE_UNSUPPORTED, 'suppressDefinitiveRecoveryClaims': True},
+        )
+        self.assertIsNone(result['bestScenarioId'])
+        self.assertTrue(result['recommendationsSuppressed'])
+        self.assertIn('no scenario can be presented as a recommendation'.lower(), result['recommendationCaveat'].lower())
+
+    def test_harmful_side_effects_remain_visible_even_when_a_scenario_is_best(self):
+        # "Harmful side effects must remain visible" — newlyCriticalCount/
+        # worsenedCount etc. must never be hidden or filtered out of a
+        # row just because it happens to carry the best recovery figure.
+        result = compare_recovery_scenarios([
+            _scenario_summary('s1', 'Mixed Outcome', 'v1', {
+                'recoveryDays': 4, 'available': True,
+                'sideEffects': {'newlyCriticalCount': 3, 'worsenedCount': 2, 'newlyNegativeFloatCount': 1},
+            }),
+        ])
+        self.assertEqual(result['bestScenarioId'], 's1')
+        row = result['rows'][0]
+        self.assertEqual(row['newlyCriticalCount'], 3)
+        self.assertEqual(row['worsenedCount'], 2)
+        self.assertEqual(row['newlyNegativeFloatCount'], 1)
+
+    def test_no_control_run_confidence_supplied_never_suppresses_a_genuine_best(self):
+        # Backward compatibility — omitting the new argument entirely
+        # (existing callers) must behave exactly as before this fix.
+        result = compare_recovery_scenarios([
+            _scenario_summary('s1', 'Genuine Improvement', 'v1', {'recoveryDays': 4, 'available': True}),
+        ])
+        self.assertEqual(result['bestScenarioId'], 's1')
+        self.assertFalse(result['recommendationsSuppressed'])
+        self.assertIsNone(result['overallControlRunConfidence'])
+
     def test_remaining_contractual_delay_computed_against_contractual_date_not_control(self):
         result = compare_recovery_scenarios(
             [_scenario_summary('s1', 'A', 'v1', {'scenarioForecastFinish': '2026-10-15', 'available': True})],

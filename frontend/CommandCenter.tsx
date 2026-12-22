@@ -4,9 +4,10 @@
 // nothing here recalculates anything) plus navigation cards into the
 // eight planned modules. Schedule Quality, Critical Path, and Field &
 // Manpower are existing panels inside the Field Dashboard, opened here
-// with a deep-link hint to land already expanded; Time Machine and
-// Recovery Simulator are their own dedicated pages (Phase 2D and Phase
-// 3B respectively). Every remaining card is explicitly "Coming Soon"
+// with a deep-link hint to land already expanded; Time Machine,
+// Recovery Simulator, and Predictive Delay Radar are their own
+// dedicated pages (Phase 2D, Phase 3B, and Phase 4 respectively).
+// Every remaining card is explicitly "Coming Soon"
 // with no placeholder numbers, per the ScheduleIQ 2.0 directive's own
 // rule: never present a future module as if it already has verified
 // data behind it.
@@ -72,7 +73,7 @@ const MODULES: ModuleCard[] = [
     description: "Compare any two schedule versions — movement, criticality transitions, milestone evolution, evidence." },
   { id: "recoverySimulator", title: "Recovery Simulator", status: "live", navView: "recoverySimulator",
     description: "What-if recovery scenarios on a ScheduleIQ Scenario Calculation CPM engine, without touching the official schedule. Limited-confidence results are clearly disclosed." },
-  { id: "delayRadar", title: "Delay Radar", status: "comingSoon",
+  { id: "delayRadar", title: "Delay Radar", status: "live", navView: "delayRadar",
     description: "Early-warning indicators from float consumption, update history, and field productivity." },
   { id: "aiCopilot", title: "AI Copilot", status: "comingSoon",
     description: "Natural-language Q&A grounded in your actual, authorized schedule data." },

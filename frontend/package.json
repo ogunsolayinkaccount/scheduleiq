@@ -20,7 +20,8 @@
     "test:timeMachine": "tsc timeMachineFormat.ts --outDir .tmp-test --module esnext --target es2020 --lib es2020,dom --skipLibCheck && node --test tests/timeMachineFormat.test.mjs",
     "test:timeMachineHistory": "tsc timeMachineHistoryFormat.ts timeMachineFormat.ts --outDir .tmp-test --module esnext --target es2020 --lib es2020,dom --skipLibCheck && node --test tests/timeMachineHistoryFormat.test.mjs",
     "test:scheduleLogicIntelligence": "tsc scheduleLogicIntelligenceFormat.ts timeMachineFormat.ts --outDir .tmp-test --module esnext --target es2020 --lib es2020,dom --skipLibCheck && node --test tests/scheduleLogicIntelligenceFormat.test.mjs",
-    "test:recoveryGantt": "tsc recoveryGanttFormat.ts --outDir .tmp-test --module esnext --target es2020 --lib es2020,dom --skipLibCheck && node --test tests/recoveryGanttFormat.test.mjs"
+    "test:recoveryGantt": "tsc recoveryGanttFormat.ts --outDir .tmp-test --module esnext --target es2020 --lib es2020,dom --skipLibCheck && node --test tests/recoveryGanttFormat.test.mjs",
+    "test:delayRadar": "tsc delayRadarFormat.ts --outDir .tmp-test --module esnext --target es2020 --lib es2020,dom --skipLibCheck && node --test tests/delayRadarFormat.test.mjs"
   },
   "dependencies": {
     "react": "^18.3.1",

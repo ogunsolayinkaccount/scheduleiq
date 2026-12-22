@@ -21,6 +21,7 @@ import FieldDashboard from "./FieldDashboard";
 import CommandCenter from "./CommandCenter";
 import TimeMachine from "./TimeMachine";
 import RecoverySimulator from "./RecoverySimulator";
+import DelayRadar from "./DelayRadar";
 import Sidebar from "./Sidebar";
 import { ThemeProvider } from "./theme";
 import IssueRegister from "./IssueRegister";
@@ -1199,7 +1200,7 @@ function Header({files,selectedIds,onSelectionChange,onSelectFiles,onReset,view,
             ambiguity flagged in review, so they're hidden (not merged —
             merging them without a verified architecture plan is explicitly
             out of scope) whenever Command Center is the active view. */}
-        {view!=="commandCenter"&&view!=="timeMachine"&&view!=="recoverySimulator"&&(
+        {view!=="commandCenter"&&view!=="timeMachine"&&view!=="recoverySimulator"&&view!=="delayRadar"&&(
           <>
             <ProjectSelector files={files} selectedIds={selectedIds} onChange={onSelectionChange} onDelete={onDeleteProject}/>
             <IntelligenceSync files={files}/>
@@ -1228,9 +1229,9 @@ function Header({files,selectedIds,onSelectionChange,onSelectFiles,onReset,view,
             </div>
           </>
         )}
-        {(view==="commandCenter"||view==="timeMachine"||view==="recoverySimulator")&&(
+        {(view==="commandCenter"||view==="timeMachine"||view==="recoverySimulator"||view==="delayRadar")&&(
           <span style={{fontSize:11,color:C.muted2,fontStyle:"italic"}}>
-            Project, version, and Data Date for {view==="commandCenter"?"Command Center":"Time Machine"} are selected below — this bar's legacy project list and session Data Date don't apply here.
+            Project, version, and Data Date for {view==="commandCenter"?"Command Center":view==="recoverySimulator"?"Recovery Simulator":view==="delayRadar"?"Predictive Delay Radar":"Time Machine"} are selected below — this bar's legacy project list and session Data Date don't apply here.
           </span>
         )}
 
@@ -6055,6 +6056,13 @@ function AppShell(){
   // One-shot deep-link hint from the Command Center — which Field
   // Dashboard panel to land already-expanded on.
   const [preferredExpandPanel,setPreferredExpandPanel]=useState<"quality"|"explorer"|"weekly"|undefined>(undefined);
+  // Cross-module navigation (ScheduleIQ 2.0 Phase 4C item 6) — Predictive
+  // Delay Radar's own deep links into Time Machine. preferredActivityId
+  // above is reused for Activity History (same activity-identity
+  // convention Float Analysis already uses); preferredMilestoneId is new,
+  // for Milestone Evolution.
+  const [preferredTimeMachineTab,setPreferredTimeMachineTab]=useState<string|undefined>(undefined);
+  const [preferredMilestoneId,setPreferredMilestoneId]=useState<string|undefined>(undefined);
   const handleCommandCenterNavigate=useCallback((v:string,projectId:string,versionId:string,expandPanel?:"quality"|"explorer"|"weekly")=>{
     setPreferredProjectId(projectId);
     setPreferredVersionId(versionId);
@@ -6131,6 +6139,50 @@ function AppShell(){
   const handleDashboardOpenIntelligence=useCallback(()=>{
     setView("intelligence");
   },[]);
+  // Predictive Delay Radar's own cross-module navigation (Phase 4C item
+  // 6) — preserves project/version/activity/milestone identity into
+  // Time Machine's Activity History / Milestone Evolution tabs, never a
+  // second, divergent navigation mechanism from the ones above.
+  const handleOpenTimeMachine=useCallback((projectId:string,tab?:string,activityId?:string,milestoneId?:string)=>{
+    setPreferredProjectId(projectId);
+    setPreferredTimeMachineTab(tab);
+    setPreferredActivityId(activityId);
+    setPreferredMilestoneId(milestoneId);
+    setView("timeMachine");
+  },[]);
+  const handleOpenRecoverySimulator=useCallback((projectId:string,versionId?:string)=>{
+    setPreferredProjectId(projectId);
+    setPreferredVersionId(versionId);
+    setView("recoverySimulator");
+  },[]);
+  // Final checkpoint verification fix — Delay Radar's own "go to the
+  // existing Risk Register" link must NEVER reuse handleAnalyzeRecovery/
+  // preferredRiskKey: RiskIntelligence.tsx's own initialRiskKey always
+  // forces the "Recovery Scenarios" tab (never "register") AND, once
+  // there, automatically POSTs a brand-new RecoveryScenario the moment
+  // that tab mounts — a real, unintended write side effect from what a
+  // user expects to be a passive navigation click. This handler lands
+  // on the Risk Register tab only, with no riskKey, so that mechanism
+  // never fires. riskKey is deliberately NOT accepted here: Delay
+  // Radar's warnings and risk_register.py's own register are computed
+  // by two independent algorithms over different signal sets (see the
+  // Phase 4 checkpoint report), so there is no reliable bare-Activity-
+  // Code match to highlight on arrival for most Delay Radar categories.
+  const handleOpenRiskRegisterPage=useCallback((projectId:string,versionId?:string)=>{
+    setPreferredProjectId(projectId);
+    setPreferredVersionId(versionId);
+    setPreferredRiskKey(undefined);
+    setPreferredSubTab("register");
+    setView("riskIntel");
+  },[]);
+  // Critical Path Explorer / Schedule Quality Gate are both the SAME
+  // Field Dashboard + expandPanel destination handleCommandCenterNavigate
+  // already uses — this just gives Delay Radar a same-shaped (projectId,
+  // versionId, panel) call instead of needing to know that "fieldDashboard"
+  // view-id internal.
+  const handleOpenFieldPanel=useCallback((projectId:string,versionId:string,panel:"quality"|"explorer"|"weekly")=>{
+    handleCommandCenterNavigate("fieldDashboard",projectId,versionId,panel);
+  },[handleCommandCenterNavigate]);
   // Manual top-nav clicks are not a quick-link — clear any one-shot deep-link
   // intent so navigating away and back (e.g. via the nav bar, not another
   // quick-link) lands on each workspace's normal default tab instead of
@@ -6144,6 +6196,8 @@ function AppShell(){
     setPreferredFloatFilter(undefined);
     setPreferredAssessmentFilter(undefined);
     setPreferredExpandPanel(expandPanel);
+    setPreferredTimeMachineTab(undefined);
+    setPreferredMilestoneId(undefined);
     setView(v);
   },[]);
   const [M,setM]=useState<any>(null);
@@ -6537,7 +6591,7 @@ function AppShell(){
       {/* Data date banner — shown when not today. Never on Command Center:
           this is the same legacy, session-only context hidden in Header
           above, for the same reason (ScheduleIQ 2.0 §4). */}
-      {view!=="commandCenter"&&view!=="timeMachine"&&view!=="recoverySimulator"&&dataDate!==new Date().toISOString().slice(0,10)&&(
+      {view!=="commandCenter"&&view!=="timeMachine"&&view!=="recoverySimulator"&&view!=="delayRadar"&&dataDate!==new Date().toISOString().slice(0,10)&&(
         <div style={{background:dataDate>new Date().toISOString().slice(0,10)?"rgba(212,168,67,0.1)":"rgba(167,139,250,0.1)",borderBottom:`1px solid ${dataDate>new Date().toISOString().slice(0,10)?C.gold:C.purple}`,padding:"8px 22px",display:"flex",alignItems:"center",gap:12,fontSize:13}}>
           <span style={{fontSize:16}}>{dataDate>new Date().toISOString().slice(0,10)?"📅":"🕐"}</span>
           <span style={{color:dataDate>new Date().toISOString().slice(0,10)?C.gold:C.purple,fontWeight:600}}>
@@ -6574,7 +6628,7 @@ function AppShell(){
         {/* Left phase sidebar — only shown when a file is loaded, and never
             on the Command Center (ScheduleIQ 2.0 §6 — that space goes to
             the executive KPIs/module cards instead on that one view). */}
-        {M&&view!=="commandCenter"&&view!=="timeMachine"&&view!=="recoverySimulator"&&(()=>{
+        {M&&view!=="commandCenter"&&view!=="timeMachine"&&view!=="recoverySimulator"&&view!=="delayRadar"&&(()=>{
           const counts=Object.fromEntries(
             PHASE_CATS.map(p=>[p.id, adjustedActivities.filter((a:any)=>p.test(a)).length])
           );
@@ -6613,10 +6667,11 @@ function AppShell(){
               Dashboard, which has its own upload flow; the existing
               "+ Add Files" control in the header above still works
               exactly as before for the legacy/demo workflow). */}
-          {!M&&!metricsLoading&&!metricsError&&view!=="commandCenter"&&view!=="timeMachine"&&view!=="recoverySimulator"&&<HomeUploadPanel onLoad={handleLoad} onSelectFiles={handleSelectFilesToLoad}/>}
+          {!M&&!metricsLoading&&!metricsError&&view!=="commandCenter"&&view!=="timeMachine"&&view!=="recoverySimulator"&&view!=="delayRadar"&&<HomeUploadPanel onLoad={handleLoad} onSelectFiles={handleSelectFilesToLoad}/>}
           {view==="commandCenter"                  &&<CommandCenter onNavigate={handleCommandCenterNavigate}/>}
-          {view==="timeMachine"                    &&<TimeMachine/>}
-          {view==="recoverySimulator"               &&<RecoverySimulator/>}
+          {view==="timeMachine"                    &&<TimeMachine initialProjectId={preferredProjectId} initialTab={preferredTimeMachineTab as any} initialActivityId={preferredActivityId} initialMilestoneId={preferredMilestoneId}/>}
+          {view==="recoverySimulator"               &&<RecoverySimulator initialProjectId={preferredProjectId} initialVersionId={preferredVersionId}/>}
+          {view==="delayRadar"                      &&<DelayRadar onNavigateToTimeMachine={handleOpenTimeMachine} onNavigateToRecoverySimulator={handleOpenRecoverySimulator} onNavigateToRiskRegister={handleOpenRiskRegisterPage} onNavigateToFieldPanel={handleOpenFieldPanel}/>}
           {view==="dashboard"                      &&<Dashboard initialProjectId={preferredProjectId} initialVersionId={preferredVersionId}
             onOpenFloatAnalysis={handleDashboardOpenFloatAnalysis} onOpenActivityAnalysis={handleDashboardOpenActivityAnalysis}
             onOpenUpdateAnalysis={handleDashboardOpenUpdateAnalysis} onOpenRiskMilestones={handleDashboardOpenRiskMilestones}

@@ -192,6 +192,40 @@ def _designated_contractual_completion_date(project, version):
     return parse_date(act.get('earlyFinish') or act.get('bFinish'))
 
 
+def _shared_control_run_confidence_for(version):
+    """Phase 4 item 2 — the narrow Phase 3 analytical safeguard
+    correction. Computes the SHARED control run's own confidence
+    classification for one version (never a second, divergent
+    calculation per scenario — every scenario compared together already
+    shares this one version), so compare_recovery_scenarios can refuse
+    to crown a "best" scenario when that shared control run is
+    hard-blocked, and can otherwise attach an explicit, never-bare
+    caveat citing the real confidence level. Returns None (never a
+    guess) when the version has no usable Data Date."""
+    if not version:
+        return None
+    data_date = _effective_data_date(version)
+    if not data_date:
+        return None
+    calendars = _calendars_for(version)
+    try:
+        return compute_control_run(version.activities_json, data_date, calendars)
+    except Exception:
+        return None
+
+
+def _delay_radar_risk_key(category: str, entity_id: str) -> str:
+    """Phase 4C item 2 — a Delay Radar warning's ScheduleRisk identity is
+    (category, entityId), never bare entityId alone, so acknowledging a
+    PROCUREMENT_RISK warning on an activity never silently also
+    acknowledges an unrelated FLOAT_EROSION warning on that SAME
+    activity. The 'DELAY_RADAR:' prefix keeps this id space disjoint
+    from risk_register.py's own bare-Activity-Code risk_key convention —
+    project_risk_register() only ever joins by the bare codes IT
+    computes, so it can never see or be affected by these."""
+    return f'DELAY_RADAR:{category}:{entity_id}'
+
+
 _WEEKDAY_ABBR = {1: 'Mon', 2: 'Tue', 3: 'Wed', 4: 'Thu', 5: 'Fri', 6: 'Sat', 7: 'Sun'}
 
 
@@ -5524,13 +5558,14 @@ def project_recovery_scenarios_compare(request, pk):
         imported_project_finish = max(imported_finishes) if imported_finishes else None
 
     contractual_completion_date = _designated_contractual_completion_date(project, scenarios[0].schedule_upload if scenarios else None)
+    control_run_confidence = _shared_control_run_confidence_for(scenarios[0].schedule_upload) if scenarios else None
 
     summaries = [{
         'id': str(s.id), 'name': s.name, 'scheduleUploadId': str(s.schedule_upload_id), 'result': s.result or {},
     } for s in scenarios]
 
     try:
-        result = compare_recovery_scenarios(summaries, imported_project_finish, contractual_completion_date)
+        result = compare_recovery_scenarios(summaries, imported_project_finish, contractual_completion_date, control_run_confidence)
     except Exception as exc:
         import traceback
         return error_response(f'Scenario comparison failed: {exc} | {traceback.format_exc()[-600:]}', status=500)
@@ -5603,13 +5638,14 @@ def project_recovery_scenarios_compare_export(request, pk):
         imported_project_finish = max(imported_finishes) if imported_finishes else None
 
     contractual_completion_date = _designated_contractual_completion_date(project, scenarios[0].schedule_upload if scenarios else None)
+    control_run_confidence = _shared_control_run_confidence_for(scenarios[0].schedule_upload if scenarios else None)
 
     summaries = [{
         'id': str(s.id), 'name': s.name, 'scheduleUploadId': str(s.schedule_upload_id), 'result': s.result or {},
     } for s in scenarios]
 
     try:
-        comparison = compare_recovery_scenarios(summaries, imported_project_finish, contractual_completion_date)
+        comparison = compare_recovery_scenarios(summaries, imported_project_finish, contractual_completion_date, control_run_confidence)
         xlsx_bytes = generate_scenario_comparison_excel(comparison, project.name)
     except Exception as exc:
         import traceback
@@ -5617,6 +5653,184 @@ def project_recovery_scenarios_compare_export(request, pk):
 
     response = HttpResponse(xlsx_bytes, content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
     response['Content-Disposition'] = f'attachment; filename="{project.name}_recovery_scenario_comparison.xlsx"'.replace(' ', '_')
+    return response
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# GET /api/projects/<id>/delay-radar/ (ScheduleIQ 2.0 Phase 4, first increment)
+# ─────────────────────────────────────────────────────────────────────────────
+
+@require_role('VIEWER')
+@require_http_methods(['GET'])
+def project_delay_radar(request, pk):
+    """Predictive Delay Radar — early warning register orchestrated over
+    EXISTING engines (update_intelligence.py, time_machine_history.py)
+    across this project's own real, authorized historical version
+    series. Never combines a different project's records; reuses the
+    same version_chronology-backed _resolve_version_range/_versions_data
+    helpers every other Time Machine endpoint already uses, so duplicate
+    Data Dates and irregular update intervals are handled identically to
+    those endpoints, not by a second, divergent resolution path."""
+    from .delay_radar_engine import build_early_warnings
+    from .models import MilestoneDefinition, Project
+
+    try:
+        project = Project.objects.get(pk=pk)
+    except Exception:
+        return error_response('Project not found', status=404)
+
+    ordered, err = _resolve_version_range(project, request)
+    if err:
+        return err
+    if len(ordered) > time_machine_history.MAX_VERSIONS:
+        return error_response(f'Too many versions selected — the maximum is {time_machine_history.MAX_VERSIONS}.', status=400)
+    if len(ordered) < 2:
+        return error_response('At least 2 historical versions are required for Predictive Delay Radar analysis.', status=400)
+
+    baseline_activities = None
+    baseline_id = request.GET.get('baselineVersion')
+    if baseline_id:
+        from .models import ScheduleUpload
+        bv = ScheduleUpload.objects.filter(pk=baseline_id, project=project, is_deleted=False).first()
+        if not bv:
+            return error_response('baselineVersion was not found for this project.', status=404)
+        baseline_activities = bv.activities_json
+
+    milestone_defs = list(MilestoneDefinition.objects.filter(project=project))
+    milestone_ids = [m.activity_id for m in milestone_defs] or None
+    contractual_milestone_ids = [m.activity_id for m in milestone_defs if m.milestone_category == 'CONTRACTUAL_COMPLETION'] or None
+
+    try:
+        result = build_early_warnings(
+            str(project.id), _versions_data(ordered), milestone_ids=milestone_ids, baseline_activities=baseline_activities,
+            contractual_milestone_ids=contractual_milestone_ids,
+        )
+    except Exception as exc:
+        import traceback
+        return error_response(f'Delay Radar analysis failed: {exc} | {traceback.format_exc()[-600:]}', status=500)
+
+    # Phase 4C item 2 (fixing a real Phase 4B identity bug) — reuses the
+    # EXISTING risk register (ScheduleRisk) rather than creating a
+    # second, competing register, but keys each warning's acknowledgement
+    # by (category, entityId), NEVER bare entityId alone. risk_register.py's
+    # OWN rows (created via the pre-existing /risk-register/<risk_key>/
+    # endpoint outside Delay Radar) always use a bare Activity Code as
+    # risk_key — never this "DELAY_RADAR:" - prefixed format — so the two
+    # id spaces can never collide, and project_risk_register's own
+    # lookups (which only ever join by the bare Activity Codes IT
+    # computes) never see or are affected by these composite keys.
+    # Without this, acknowledging one activity's PROCUREMENT_RISK
+    # warning would have silently also shown as "acknowledged" on an
+    # unrelated FLOAT_EROSION warning for the SAME activity — a real
+    # identity bug, not a hypothetical one.
+    from .models import ScheduleRisk
+    all_warnings = list(result.get('warnings', [])) + list(result.get('historicalFindings', []))
+    risk_keys = {_delay_radar_risk_key(w['category'], w['entityId']) for w in all_warnings}
+    risk_rows = {sr.risk_key: sr for sr in ScheduleRisk.objects.filter(project=project, risk_key__in=risk_keys)}
+    for w in all_warnings:
+        key = _delay_radar_risk_key(w['category'], w['entityId'])
+        w['riskKey'] = key
+        sr = risk_rows.get(key)
+        w['riskRegisterStatus'] = _serialize_schedule_risk_workflow(sr) if sr else None
+
+    historical_trend = None
+    if request.GET.get('includeHistoricalTrend') == 'true':
+        # Opt-in (Phase 4C item 6) — this recomputes the whole register
+        # against one fewer version, roughly doubling the cost of this
+        # request; never bundled into the default response.
+        from .delay_radar_engine import build_historical_risk_trend
+        try:
+            historical_trend = build_historical_risk_trend(
+                str(project.id), _versions_data(ordered), milestone_ids=milestone_ids, baseline_activities=baseline_activities,
+                contractual_milestone_ids=contractual_milestone_ids,
+            )
+            if historical_trend.get('available'):
+                for bucket in ('newlyDetected', 'persistent', 'noLongerDetected'):
+                    for w in historical_trend[bucket]:
+                        w['riskKey'] = _delay_radar_risk_key(w['category'], w['entityId'])
+        except Exception as exc:
+            import traceback
+            historical_trend = {'available': False, 'reason': f'{exc} | {traceback.format_exc()[-400:]}'}
+
+    return JsonResponse({
+        'projectId': str(project.id), 'projectName': project.name, 'available': True,
+        'dataDateConflicts': {
+            k.isoformat(): [str(x) for x in v]
+            for k, v in version_chronology.data_date_conflicts(ordered).items()
+        },
+        'historicalTrend': historical_trend,
+        **result,
+    })
+
+
+@require_role('VIEWER')
+@require_http_methods(['GET'])
+def project_delay_radar_export(request, pk):
+    """Phase 4C item 5 — Excel export of the Predictive Delay Radar
+    register. Reuses the EXACT same build_early_warnings() call (and the
+    same risk-register attachment / opt-in historical-trend logic)
+    project_delay_radar already makes above — never a second, divergent
+    computation of any score, date, or classification."""
+    from .delay_radar_engine import build_early_warnings
+    from .delay_radar_export import generate_delay_radar_excel
+    from .models import MilestoneDefinition, Project, ScheduleRisk
+
+    try:
+        project = Project.objects.get(pk=pk)
+    except Exception:
+        return error_response('Project not found', status=404)
+
+    ordered, err = _resolve_version_range(project, request)
+    if err:
+        return err
+    if len(ordered) > time_machine_history.MAX_VERSIONS:
+        return error_response(f'Too many versions selected — the maximum is {time_machine_history.MAX_VERSIONS}.', status=400)
+    if len(ordered) < 2:
+        return error_response('At least 2 historical versions are required for Predictive Delay Radar analysis.', status=400)
+
+    baseline_activities = None
+    baseline_id = request.GET.get('baselineVersion')
+    if baseline_id:
+        from .models import ScheduleUpload
+        bv = ScheduleUpload.objects.filter(pk=baseline_id, project=project, is_deleted=False).first()
+        if not bv:
+            return error_response('baselineVersion was not found for this project.', status=404)
+        baseline_activities = bv.activities_json
+
+    milestone_defs = list(MilestoneDefinition.objects.filter(project=project))
+    milestone_ids = [m.activity_id for m in milestone_defs] or None
+    contractual_milestone_ids = [m.activity_id for m in milestone_defs if m.milestone_category == 'CONTRACTUAL_COMPLETION'] or None
+
+    try:
+        result = build_early_warnings(
+            str(project.id), _versions_data(ordered), milestone_ids=milestone_ids, baseline_activities=baseline_activities,
+            contractual_milestone_ids=contractual_milestone_ids,
+        )
+
+        all_warnings = list(result.get('warnings', [])) + list(result.get('historicalFindings', []))
+        risk_keys = {_delay_radar_risk_key(w['category'], w['entityId']) for w in all_warnings}
+        risk_rows = {sr.risk_key: sr for sr in ScheduleRisk.objects.filter(project=project, risk_key__in=risk_keys)}
+        for w in all_warnings:
+            key = _delay_radar_risk_key(w['category'], w['entityId'])
+            w['riskKey'] = key
+            sr = risk_rows.get(key)
+            w['riskRegisterStatus'] = _serialize_schedule_risk_workflow(sr) if sr else None
+
+        historical_trend = None
+        if request.GET.get('includeHistoricalTrend') == 'true':
+            from .delay_radar_engine import build_historical_risk_trend
+            historical_trend = build_historical_risk_trend(
+                str(project.id), _versions_data(ordered), milestone_ids=milestone_ids, baseline_activities=baseline_activities,
+                contractual_milestone_ids=contractual_milestone_ids,
+            )
+
+        xlsx_bytes = generate_delay_radar_excel(result, project.name, historical_trend=historical_trend)
+    except Exception as exc:
+        import traceback
+        return error_response(f'Excel export error: {exc} | {traceback.format_exc()[-600:]}', status=500)
+
+    response = HttpResponse(xlsx_bytes, content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+    response['Content-Disposition'] = f'attachment; filename="{project.name}_delay_radar.xlsx"'.replace(' ', '_')
     return response
 
 
