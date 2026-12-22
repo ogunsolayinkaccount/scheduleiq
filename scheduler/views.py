@@ -48,7 +48,7 @@ from .schedule_risk import compute_risk
 from .milestones import build_milestone_report, upcoming_within_horizon
 from .ai_context import build_ai_context, classify_focus
 from .ai import get_provider
-from .ai.prompts import build_chat_system_prompt, build_review_system_prompt
+from .ai.prompts import build_chat_system_prompt, build_copilot_system_prompt, build_review_system_prompt
 from .recovery_engine import run_scenario, compute_control_run, compare_recovery_scenarios
 from . import risk_register
 from . import driving_chain
@@ -1445,7 +1445,7 @@ def threshold_profiles(request):
 # PUT /api/threshold-profiles/<pk>/
 # ─────────────────────────────────────────────────────────────────────────────
 
-@require_role('VIEWER', PUT='SCHEDULER', PATCH='SCHEDULER')
+@require_role('VIEWER', PUT='SCHEDULER', PATCH='SCHEDULER', project_pk_kwarg=None)
 @require_http_methods(['GET', 'PUT', 'PATCH'])
 def threshold_profile_detail(request, pk):
     try:
@@ -2428,6 +2428,15 @@ def projects(request):
 
     if request.method == 'GET':
         qs = Project.objects.all().order_by('name')
+        # Phase 5B item 3 — when project-access-control enforcement is
+        # on, a restricted (non-Administrator) user's project list is
+        # narrowed to their own authorized_project_ids_for(). Returns
+        # None (skip filtering) when enforcement is off or the user is
+        # an Administrator — identical to today's behavior either way.
+        from .project_access import authorized_project_ids_for
+        authorized_ids = authorized_project_ids_for(request.user)
+        if authorized_ids is not None:
+            qs = qs.filter(id__in=authorized_ids)
         # withVersions=true: analytical views (Intelligence) only want
         # projects that actually have a schedule to analyze — an emptied
         # project stays visible to the project-management screens (which
@@ -2469,6 +2478,87 @@ def projects(request):
         description=body.get('description', ''),
     )
     return JsonResponse({'id': str(project.id), 'name': project.name}, status=201)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# GET/POST /api/projects/<id>/members/ (ScheduleIQ 2.0 Phase 5B item 3)
+# DELETE   /api/projects/<id>/members/<membership_id>/
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _membership_summary(m):
+    return {
+        'id': str(m.id), 'username': m.user.username,
+        'grantedBy': m.granted_by.username if m.granted_by else None,
+        'grantedAt': m.granted_at.isoformat(),
+    }
+
+
+@require_role('ADMINISTRATOR')
+@require_http_methods(['GET', 'POST'])
+def project_members(request, pk):
+    """The 'authorized administrative workflow' Phase 5B item 3 asks
+    for — ADMINISTRATOR-only, regardless of whether project-access-
+    control enforcement is currently on (so the membership table can be
+    populated in advance of a future, deliberate decision to enable
+    it — never a surprise empty table the moment enforcement is
+    switched on)."""
+    from django.contrib.auth.models import User
+
+    from .models import Project, ProjectMembership
+
+    try:
+        project = Project.objects.get(pk=pk)
+    except Exception:
+        return error_response('Project not found', status=404)
+
+    if request.method == 'GET':
+        memberships = ProjectMembership.objects.filter(project=project).select_related('user', 'granted_by')
+        return JsonResponse({'projectId': str(project.id), 'members': [_membership_summary(m) for m in memberships]})
+
+    try:
+        body = json.loads(request.body.decode('utf-8'))
+    except json.JSONDecodeError:
+        return error_response('Request body must be valid JSON')
+
+    username = (body.get('username') or '').strip()
+    if not username:
+        return error_response('username is required')
+    try:
+        target_user = User.objects.get(username=username)
+    except User.DoesNotExist:
+        return error_response(f'No user named "{username}" exists.', status=404)
+
+    membership, created = ProjectMembership.objects.get_or_create(
+        user=target_user, project=project, defaults={'granted_by': request.user},
+    )
+    if created:
+        _write_audit_log(
+            request.user.username, 'PROJECT_MEMBERSHIP_GRANTED', 'Project', project.id,
+            new_value={'grantedToUsername': username, 'membershipId': str(membership.id)},
+        )
+    return JsonResponse(_membership_summary(membership), status=201 if created else 200)
+
+
+@require_role('ADMINISTRATOR')
+@require_http_methods(['DELETE'])
+def project_member_detail(request, pk, membership_id):
+    from .models import Project, ProjectMembership
+
+    try:
+        project = Project.objects.get(pk=pk)
+    except Exception:
+        return error_response('Project not found', status=404)
+
+    membership = ProjectMembership.objects.filter(pk=membership_id, project=project).first()
+    if not membership:
+        return error_response('Membership not found for this project.', status=404)
+    removed_username = membership.user.username
+    membership.delete()
+    _write_audit_log(
+        request.user.username, 'PROJECT_MEMBERSHIP_REVOKED', 'Project', project.id,
+        new_value={'removedUsername': removed_username, 'membershipId': str(membership_id)},
+    )
+    return JsonResponse({'deleted': True})
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -5111,25 +5201,57 @@ def project_ai_review(request, pk):
         import traceback
         return error_response(f'Context build error: {exc} | {traceback.format_exc()[-600:]}', status=500)
 
+    # Phase 5A — an AI_PROVIDER/OPENAI_API_KEY environment configuration
+    # is NEVER by itself authorization to transmit this project's
+    # evidence externally; see ai_authorization.py's own docstring. Both
+    # the app-level EXTERNAL_AI_PROCESSING_ENABLED setting AND this
+    # project's own external_ai_authorized flag must be true, checked
+    # BEFORE the provider is even asked whether it is configured.
+    from .ai_authorization import authorize_external_ai
+    authz = authorize_external_ai(project)
+    # Phase 5D item 13 — AI Review now also writes to the SAME AuditLog
+    # infrastructure the Copilot already uses, never raw context/prompt
+    # content, never credentials — only the decision outcome.
+    audit_summary = {'reportType': report_type, 'versionId': str(version.id)}
+    if not authz.allowed:
+        audit_summary.update({'authorizationOutcome': 'DENIED', 'executionStatus': 'DETERMINISTIC_ONLY'})
+        _write_audit_log(request.user.username, 'AI_REVIEW_REQUEST', 'Project', project.id, new_value=audit_summary)
+        return JsonResponse({
+            'configured': False, 'message': 'AI analysis is not configured.', 'context': context,
+            'externalAiAuthorization': authz.to_dict(),
+        })
+
     provider = get_provider()
     if not provider.is_configured():
+        audit_summary.update({'authorizationOutcome': 'ALLOWED', 'providerMode': 'none', 'executionStatus': 'DETERMINISTIC_ONLY'})
+        _write_audit_log(request.user.username, 'AI_REVIEW_REQUEST', 'Project', project.id, new_value=audit_summary)
         return JsonResponse({'configured': False, 'message': 'AI analysis is not configured.', 'context': context})
 
     system_prompt = build_review_system_prompt(report_type)
     user_prompt = json.dumps({'context': context, 'reportType': report_type}, default=str)
     ai_response = provider.complete(system_prompt, user_prompt)
+    audit_summary.update({
+        'authorizationOutcome': 'ALLOWED', 'providerMode': provider.name,
+        'latencyMs': getattr(ai_response, 'latency_ms', None), 'tokenUsage': getattr(ai_response, 'usage', None),
+    })
 
     if not ai_response.ok:
+        audit_summary.update({'executionStatus': 'PROVIDER_ERROR', 'errorType': getattr(ai_response, 'error_type', None)})
+        _write_audit_log(request.user.username, 'AI_REVIEW_REQUEST', 'Project', project.id, outcome='FAILURE', new_value=audit_summary)
         return JsonResponse({'configured': True, 'error': ai_response.error, 'errorType': getattr(ai_response, 'error_type', None), 'context': context}, status=502)
 
     try:
         parsed = json.loads(ai_response.text)
     except json.JSONDecodeError:
+        audit_summary.update({'executionStatus': 'UNPARSEABLE_RESPONSE'})
+        _write_audit_log(request.user.username, 'AI_REVIEW_REQUEST', 'Project', project.id, outcome='FAILURE', new_value=audit_summary)
         return JsonResponse({
             'configured': True, 'error': 'AI provider returned malformed JSON.',
             'rawText': ai_response.text[:2000], 'context': context,
         }, status=502)
 
+    audit_summary.update({'executionStatus': 'SUCCESS'})
+    _write_audit_log(request.user.username, 'AI_REVIEW_REQUEST', 'Project', project.id, new_value=audit_summary)
     return JsonResponse({'configured': True, 'reportType': report_type, 'review': parsed, 'context': context})
 
 
@@ -5208,8 +5330,24 @@ def project_ai_chat(request, pk):
         import traceback
         return error_response(f'Context build error: {exc} | {traceback.format_exc()[-600:]}', status=500)
 
+    # Phase 5A — see the matching gate in project_ai_review above.
+    from .ai_authorization import authorize_external_ai
+    authz = authorize_external_ai(project)
+    # Phase 5D item 13 — AI Chat now also writes to the SAME AuditLog
+    # infrastructure the Copilot/AI Review already use.
+    audit_summary = {'versionId': str(version.id), 'focus': focus}
+    if not authz.allowed:
+        audit_summary.update({'authorizationOutcome': 'DENIED', 'executionStatus': 'DETERMINISTIC_ONLY'})
+        _write_audit_log(request.user.username, 'AI_CHAT_REQUEST', 'Project', project.id, new_value=audit_summary)
+        return JsonResponse({
+            'configured': False, 'message': 'AI analysis is not configured.',
+            'focus': focus, 'context': context, 'externalAiAuthorization': authz.to_dict(),
+        })
+
     provider = get_provider()
     if not provider.is_configured():
+        audit_summary.update({'authorizationOutcome': 'ALLOWED', 'providerMode': 'none', 'executionStatus': 'DETERMINISTIC_ONLY'})
+        _write_audit_log(request.user.username, 'AI_CHAT_REQUEST', 'Project', project.id, new_value=audit_summary)
         return JsonResponse({
             'configured': False, 'message': 'AI analysis is not configured.',
             'focus': focus, 'context': context,
@@ -5218,24 +5356,408 @@ def project_ai_chat(request, pk):
     system_prompt = build_chat_system_prompt()
     user_prompt = json.dumps({'context': context, 'question': question}, default=str)
     ai_response = provider.complete(system_prompt, user_prompt)
+    audit_summary.update({
+        'authorizationOutcome': 'ALLOWED', 'providerMode': provider.name,
+        'latencyMs': getattr(ai_response, 'latency_ms', None), 'tokenUsage': getattr(ai_response, 'usage', None),
+    })
 
     if not ai_response.ok:
+        audit_summary.update({'executionStatus': 'PROVIDER_ERROR', 'errorType': getattr(ai_response, 'error_type', None)})
+        _write_audit_log(request.user.username, 'AI_CHAT_REQUEST', 'Project', project.id, outcome='FAILURE', new_value=audit_summary)
         return JsonResponse({'configured': True, 'error': ai_response.error, 'errorType': getattr(ai_response, 'error_type', None)}, status=502)
 
     try:
         parsed = json.loads(ai_response.text)
     except json.JSONDecodeError:
+        audit_summary.update({'executionStatus': 'UNPARSEABLE_RESPONSE'})
+        _write_audit_log(request.user.username, 'AI_CHAT_REQUEST', 'Project', project.id, outcome='FAILURE', new_value=audit_summary)
         return JsonResponse({
             'configured': True, 'error': 'AI provider returned malformed JSON.',
             'rawText': ai_response.text[:2000],
         }, status=502)
 
+    audit_summary.update({'executionStatus': 'SUCCESS'})
+    _write_audit_log(request.user.username, 'AI_CHAT_REQUEST', 'Project', project.id, new_value=audit_summary)
     return JsonResponse({
         'configured': True,
         'answer': parsed.get('answer', ''),
         'references': parsed.get('references', []),
         'confidence': parsed.get('confidence', 'medium'),
         'focus': focus,
+    })
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# POST /api/projects/<id>/copilot/ (ScheduleIQ 2.0 Phase 5A)
+# ─────────────────────────────────────────────────────────────────────────────
+
+_COPILOT_HISTORY_VERSION_LIMIT = 4  # bounded — never recomputes the entire version history for one question
+
+
+def _copilot_evidence_for(project, version, modules):
+    """DB-touching evidence assembly (ai_context.py/copilot_evidence.py
+    stay pure/DB-free) — mirrors _recovery_scenarios_summary's own
+    convention. Calls each existing engine AT MOST once, bounded to the
+    last _COPILOT_HISTORY_VERSION_LIMIT versions for the multi-version
+    modules, never the full history."""
+    from .copilot_evidence import build_delay_radar_evidence, build_quality_gate_evidence, build_time_machine_evidence
+
+    project_id = str(project.id)
+    evidence = []
+
+    newest_first = list(version_chronology.chronological_versions(project))
+    recent_oldest_first = list(reversed(newest_first[:_COPILOT_HISTORY_VERSION_LIMIT]))
+    versions_data = _versions_data(recent_oldest_first) if len(recent_oldest_first) >= 2 else []
+
+    if 'quality_gate' in modules and version is not None:
+        from .quality_engine import assess_quality
+        dd = _effective_data_date(version)
+        try:
+            quality_result = assess_quality(version.activities_json, dd)
+            evidence.extend(build_quality_gate_evidence(project_id, str(version.id), dd, quality_result))
+        except Exception:
+            pass  # evidence assembly never blocks the response — absent, not fabricated
+
+    if 'delay_radar' in modules and versions_data:
+        from .delay_radar_engine import build_early_warnings, derive_imported_milestone_ids
+        try:
+            milestone_ids = derive_imported_milestone_ids(recent_oldest_first[-1].activities_json) or None
+            early_warnings = build_early_warnings(project_id, versions_data, milestone_ids=milestone_ids)
+            evidence.extend(build_delay_radar_evidence(project_id, early_warnings))
+        except Exception:
+            pass
+
+    if 'time_machine' in modules and versions_data:
+        from .delay_radar_engine import compute_schedule_reliability_trend, derive_imported_milestone_ids
+        from .time_machine_history import build_milestone_history
+        try:
+            reliability = compute_schedule_reliability_trend(versions_data)
+            milestone_ids = derive_imported_milestone_ids(recent_oldest_first[-1].activities_json)
+            milestone_history = build_milestone_history(versions_data, milestone_ids) if milestone_ids else None
+            evidence.extend(build_time_machine_evidence(project_id, reliability, milestone_history))
+        except Exception:
+            pass
+
+    if 'critical_path' in modules and version is not None:
+        from .copilot_evidence import build_critical_path_evidence
+        dd = _effective_data_date(version)
+        try:
+            evidence.extend(build_critical_path_evidence(project_id, str(version.id), dd.isoformat() if dd else None, version.activities_json))
+        except Exception:
+            pass
+
+    if 'recovery_simulator' in modules and version is not None:
+        from .models import RecoveryScenario
+        from .copilot_evidence import build_recovery_simulator_evidence
+        try:
+            scenarios = [{
+                'id': str(s.id), 'name': s.name, 'scheduleUploadId': str(s.schedule_upload_id), 'result': s.result or {},
+            } for s in RecoveryScenario.objects.filter(project=project, schedule_upload=version).order_by('-updated_at')[:8]]
+            control_run_confidence = _shared_control_run_confidence_for(version) if scenarios else None
+            evidence.extend(build_recovery_simulator_evidence(project_id, scenarios, control_run_confidence))
+        except Exception:
+            pass
+
+    if 'risk_register' in modules and len(recent_oldest_first) >= 2:
+        from .models import ScheduleRisk
+        from . import risk_register as risk_register_module
+        try:
+            prev_v, curr_v = recent_oldest_first[-2], recent_oldest_first[-1]
+            prev_dd, curr_dd = _effective_data_date(prev_v), _effective_data_date(curr_v)
+            ui_result = update_intelligence.build_update_intelligence(prev_v.activities_json, curr_v.activities_json, prev_dd, curr_dd)
+            register = risk_register_module.build_risk_register(ui_result, None, curr_v.activities_json, curr_dd)
+            risk_keys = {r['riskKey'] for r in (register.get('risks') or [])}
+            workflow_by_key = {
+                sr.risk_key: _serialize_schedule_risk_workflow(sr)
+                for sr in ScheduleRisk.objects.filter(project=project, risk_key__in=risk_keys)
+            }
+            from .copilot_evidence import build_risk_register_evidence
+            evidence.extend(build_risk_register_evidence(project_id, register, str(curr_v.id), workflow_by_key))
+        except Exception:
+            pass
+
+    if 'lookahead' in modules and version is not None:
+        from . import baseline_progress
+        from .copilot_evidence import build_lookahead_evidence
+        try:
+            dd = _effective_data_date(version)
+            baseline_activities = _approved_baseline_activities_for(project)
+            lookahead_result = baseline_progress.build_lookahead(baseline_activities or [], version.activities_json, dd, weeks=4)
+            evidence.extend(build_lookahead_evidence(
+                project_id, str(version.id), dd.isoformat() if dd else None, lookahead_result, has_baseline=bool(baseline_activities),
+            ))
+        except Exception:
+            pass
+
+    if 'field_manpower' in modules and version is not None:
+        from .cost_engine import compute_productivity
+        from .models import WeeklyFieldReport
+        from .copilot_evidence import build_field_manpower_evidence
+        try:
+            dd = _effective_data_date(version)
+            productivity_result = compute_productivity(version.activities_json)
+            # Only a report whose ENTIRE reporting week (week_start_date
+            # through week_start_date + 6 days -- this model has no
+            # separate end-date field, so the end is computed from its own
+            # "weekly" granularity) ends on or before this historical
+            # version's own Data Date is eligible. Checking only the
+            # week's START would wrongly admit a report whose week
+            # straddles the Data Date and extends past it. A report filed
+            # LATER must never be used to describe what was known at an
+            # earlier Data Date. If dd itself is unknown, eligibility can't
+            # be established, so no report is used (UNAVAILABLE, never a guess).
+            eligible_report = None
+            if dd is not None:
+                candidate_reports = WeeklyFieldReport.objects.filter(
+                    project=project, week_start_date__lte=dd,
+                ).order_by('-week_start_date')
+                for candidate in candidate_reports:
+                    if candidate.week_start_date + timedelta(days=6) <= dd:
+                        eligible_report = candidate
+                        break
+            report_dict = None
+            if eligible_report:
+                report_dict = {
+                    'actual_headcount': eligible_report.actual_headcount,
+                    'next_week_forecast_headcount': eligible_report.next_week_forecast_headcount,
+                    'pm_projected_headcount': eligible_report.pm_projected_headcount,
+                    'monthly_target_headcount': eligible_report.monthly_target_headcount,
+                    'week_start_date': eligible_report.week_start_date.isoformat() if eligible_report.week_start_date else None,
+                }
+            evidence.extend(build_field_manpower_evidence(project_id, str(version.id), dd.isoformat() if dd else None, productivity_result, report_dict))
+        except Exception:
+            pass
+
+    if 'cost_evm' in modules and version is not None:
+        from .cost_engine import compute_cost_summary
+        from .copilot_evidence import build_cost_evm_evidence
+        try:
+            dd = _effective_data_date(version)
+            cost_summary = compute_cost_summary(version.activities_json, dd)
+            evidence.extend(build_cost_evm_evidence(project_id, str(version.id), dd.isoformat() if dd else None, cost_summary))
+        except Exception:
+            pass
+
+    return evidence
+
+
+@require_role('SCHEDULER')
+@require_POST
+def project_ai_copilot(request, pk):
+    """
+    AI Project Controls Copilot — ScheduleIQ 2.0 Phase 5A foundation.
+
+    ScheduleIQ calculates; AI interprets and explains. Every evidence
+    item reaching the provider is a standardized, bounded, already-
+    computed fact from an EXISTING engine (copilot_evidence.py) — this
+    view never recalculates a score, date, float, or classification,
+    and never lets the question select an unauthorized project/version
+    (project/version are resolved server-side from `pk`/body, never
+    trusted from the AI provider).
+
+    A deterministic, evidence-backed summary is ALWAYS computed and
+    returned — the Copilot stays useful with no provider configured, no
+    external-AI authorization, a provider error/timeout, or a response
+    that fails evidence validation (see ai_response_validation.py).
+
+    Body: {question (required), version (optional)}
+    """
+    # get_provider/build_copilot_system_prompt are imported at MODULE
+    # level (top of this file) — never re-imported locally here, which
+    # would silently bypass `patch('scheduler.views.get_provider', ...)`
+    # in tests and risk a REAL external call. This mirrors exactly how
+    # project_ai_review/project_ai_chat already call get_provider().
+    from .ai_authorization import authorize_external_ai
+    from .ai_context import classify_focus
+    from .ai_intents import (
+        ALL_INTENTS, INTENT_GENERAL, INTENT_LABELS, INTENT_WEEKLY_BRIEFING, INTENT_WEEKLY_SCHEDULE_NARRATIVE,
+        classify_intent, detect_unsupported_scope_filters, intent_to_modules,
+    )
+    from .ai_response_validation import validate_analytical_claims, validate_response_against_evidence
+    from .copilot_evidence import build_deterministic_summary
+    from .models import Project
+
+    try:
+        project = Project.objects.get(pk=pk)
+    except Exception:
+        return error_response('Project not found', status=404)
+
+    # Phase 5D — project-membership enforcement now happens centrally in
+    # @require_role() itself (permissions.py), covering this endpoint
+    # (and every other `projects/<pk>/...` endpoint) automatically — see
+    # that decorator's own docstring. No per-view check needed here
+    # anymore; this is a no-op today regardless (enforcement defaults
+    # off — see project_access.py).
+
+    # Phase 5C item 13 — scoped per (user, project), checked BEFORE any
+    # evidence is retrieved so an over-limit request never pays the cost
+    # of the analytical work it will be refused anyway.
+    from .rate_limit import check_rate_limit
+    rate = check_rate_limit(f'copilot:{request.user.id}:{project.id}')
+    if not rate['allowed']:
+        return JsonResponse({
+            'error': f"Rate limit exceeded: {rate['limit']} requests per {rate['windowSeconds']}s for this project. Try again shortly.",
+            'rateLimit': rate,
+        }, status=429)
+
+    try:
+        body = json.loads(request.body.decode('utf-8'))
+    except json.JSONDecodeError:
+        return error_response('Request body must be valid JSON')
+
+    question = (body.get('question') or '').strip()
+    if not question:
+        return error_response('question is required')
+    question = question[:2000]
+
+    version = _resolve_latest_version(project, body.get('version'))
+    if not version:
+        return error_response('No schedule version available for this project', status=404)
+
+    # Phase 5C item 9 — bounded, CLIENT-managed (never server-stored)
+    # conversation follow-ups. The client resends its own previous turn's
+    # project/version/intent/entity ids; authorization and evidence are
+    # ALWAYS re-resolved fresh from the current pk/body above — this
+    # context can narrow WHICH entities are shown, never which project/
+    # version/authorization applies. Incompatible context (a different
+    # project or version) is discarded, never carried over.
+    conversation_context = body.get('conversationContext') or {}
+    context_compatible = (
+        conversation_context.get('previousProjectId') == str(project.id)
+        and conversation_context.get('previousVersionId') == str(version.id)
+    )
+    previous_intent = conversation_context.get('previousIntent') if context_compatible else None
+    previous_entity_ids = list(conversation_context.get('previousEntityIds') or [])[:20] if context_compatible else []
+
+    intent = classify_intent(question)
+    # A short, topic-less follow-up ("Which of those are in Area C?",
+    # "How much float have they lost?") usually doesn't restate the
+    # topic and falls back to INTENT_GENERAL — reuse the PREVIOUS turn's
+    # own intent in that case, but NEVER override an intent this
+    # question's own wording clearly states.
+    effective_intent = previous_intent if (intent == INTENT_GENERAL and previous_intent in ALL_INTENTS) else intent
+    modules = intent_to_modules(effective_intent)
+    focus = classify_focus(question, version.activities_json)
+
+    evidence = _copilot_evidence_for(project, version, modules)
+    if previous_entity_ids:
+        narrowed = [e for e in evidence if e.get('entityId') in previous_entity_ids]
+        if narrowed:
+            evidence = narrowed
+    project_meta = _project_meta_dict(project)
+    version_meta = _version_meta_dict(version)
+    deterministic_summary = build_deterministic_summary(effective_intent, evidence, project_meta, version_meta)
+
+    # Phase 5D item 9 — a requested scope filter ScheduleIQ can't apply
+    # (geographic/area, or a bare value threshold like "negative float
+    # only") must be disclosed, never silently ignored while the
+    # unfiltered evidence is returned as though it had been narrowed.
+    unsupported_scope_filters = detect_unsupported_scope_filters(question)
+    if unsupported_scope_filters:
+        for description in unsupported_scope_filters:
+            deterministic_summary['limitations'].append(
+                f'This question asked to narrow results by {description}, which ScheduleIQ\'s Copilot does not '
+                'apply yet — the evidence below is NOT filtered to that criterion.'
+            )
+
+    # Phase 5D items 6/7 — a weekly briefing/schedule narrative question
+    # gets the real STRUCTURED report (reorganizing this SAME evidence
+    # list into named sections), never only the generic deterministic
+    # summary every other intent gets.
+    structured_report = None
+    if effective_intent == INTENT_WEEKLY_BRIEFING:
+        from .executive_briefing import build_executive_briefing
+        structured_report = build_executive_briefing(evidence, project_meta, version_meta)
+    elif effective_intent == INTENT_WEEKLY_SCHEDULE_NARRATIVE:
+        from .executive_briefing import build_weekly_schedule_narrative
+        structured_report = build_weekly_schedule_narrative(evidence, project_meta, version_meta)
+
+    next_entity_ids = sorted({e['entityId'] for e in evidence if e.get('entityId')})[:20]
+    next_conversation_context = {
+        'previousProjectId': str(project.id), 'previousVersionId': str(version.id),
+        'previousIntent': effective_intent, 'previousEntityIds': next_entity_ids,
+    }
+
+    base_response = {
+        'intent': effective_intent, 'intentLabel': INTENT_LABELS.get(effective_intent, effective_intent),
+        'focus': focus, 'project': project_meta, 'version': version_meta,
+        'evidence': evidence, 'deterministicSummary': deterministic_summary, 'structuredReport': structured_report,
+        'conversationContext': next_conversation_context,
+    }
+
+    audit_summary = {
+        'intent': effective_intent, 'evidenceIds': [e['evidenceId'] for e in evidence],
+        'versionId': str(version.id),
+    }
+
+    authz = authorize_external_ai(project)
+    if not authz.allowed:
+        audit_summary.update({'authorizationOutcome': 'DENIED', 'providerMode': 'none', 'executionStatus': 'DETERMINISTIC_ONLY'})
+        _write_audit_log(request.user.username, 'AI_COPILOT_REQUEST', 'Project', project.id, new_value=audit_summary)
+        return JsonResponse({**base_response, 'configured': False, 'aiGenerated': False, 'externalAiAuthorization': authz.to_dict()})
+
+    provider = get_provider()
+    if not provider.is_configured():
+        audit_summary.update({'authorizationOutcome': 'ALLOWED', 'providerMode': 'none', 'executionStatus': 'DETERMINISTIC_ONLY'})
+        _write_audit_log(request.user.username, 'AI_COPILOT_REQUEST', 'Project', project.id, new_value=audit_summary)
+        return JsonResponse({**base_response, 'configured': False, 'aiGenerated': False, 'externalAiAuthorization': authz.to_dict()})
+
+    system_prompt = build_copilot_system_prompt()
+    user_prompt = json.dumps({
+        'evidence': evidence, 'question': question, 'intent': effective_intent,
+        'project': project_meta, 'version': version_meta,
+    }, default=str)
+    ai_response = provider.complete(system_prompt, user_prompt)
+
+    audit_summary.update({
+        'authorizationOutcome': 'ALLOWED', 'providerMode': provider.name,
+        'latencyMs': getattr(ai_response, 'latency_ms', None), 'tokenUsage': getattr(ai_response, 'usage', None),
+    })
+
+    if not ai_response.ok:
+        audit_summary.update({'executionStatus': 'PROVIDER_ERROR', 'errorType': getattr(ai_response, 'error_type', None)})
+        _write_audit_log(request.user.username, 'AI_COPILOT_REQUEST', 'Project', project.id, outcome='FAILURE', new_value=audit_summary)
+        return JsonResponse({
+            **base_response, 'configured': True, 'aiGenerated': False,
+            'error': ai_response.error, 'errorType': getattr(ai_response, 'error_type', None),
+            'externalAiAuthorization': authz.to_dict(),
+        })
+
+    try:
+        parsed = json.loads(ai_response.text)
+    except json.JSONDecodeError:
+        audit_summary.update({'executionStatus': 'UNPARSEABLE_RESPONSE'})
+        _write_audit_log(request.user.username, 'AI_COPILOT_REQUEST', 'Project', project.id, outcome='FAILURE', new_value=audit_summary)
+        return JsonResponse({
+            **base_response, 'configured': True, 'aiGenerated': False,
+            'error': 'AI provider returned malformed JSON.', 'externalAiAuthorization': authz.to_dict(),
+        })
+
+    cleaned, validation_outcome = validate_response_against_evidence(parsed, evidence)
+    validated_claims, rejected_claims, claims_outcome = validate_analytical_claims(parsed.get('analyticalClaims') or [], evidence)
+    audit_summary.update({
+        'executionStatus': 'SUCCESS', 'validationOutcome': validation_outcome, 'claimsValidationOutcome': claims_outcome,
+        'rejectedClaimCount': len(rejected_claims),
+    })
+    _write_audit_log(request.user.username, 'AI_COPILOT_REQUEST', 'Project', project.id, new_value=audit_summary)
+
+    return JsonResponse({
+        **base_response, 'configured': True, 'aiGenerated': True,
+        'answer': cleaned.get('answer', ''),
+        'keyFindings': cleaned.get('keyFindings', []),
+        'evidenceReferences': cleaned.get('evidenceReferences', []),
+        'rejectedEvidenceReferences': cleaned.get('rejectedEvidenceReferences', []),
+        'analyticalClaims': validated_claims,
+        'rejectedAnalyticalClaims': rejected_claims,
+        'claimsValidationOutcome': claims_outcome,
+        'recommendedInvestigations': cleaned.get('recommendedInvestigations', []),
+        'assumptions': cleaned.get('assumptions', []),
+        'limitations': cleaned.get('limitations', []),
+        'suggestedFollowUpQuestions': cleaned.get('suggestedFollowUpQuestions', []),
+        'confidence': cleaned.get('confidence', 'medium'),
+        'validationOutcome': validation_outcome,
+        'externalAiAuthorization': authz.to_dict(),
+        'provider': {'name': provider.name},
     })
 
 

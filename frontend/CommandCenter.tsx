@@ -75,8 +75,8 @@ const MODULES: ModuleCard[] = [
     description: "What-if recovery scenarios on a ScheduleIQ Scenario Calculation CPM engine, without touching the official schedule. Limited-confidence results are clearly disclosed." },
   { id: "delayRadar", title: "Delay Radar", status: "live", navView: "delayRadar",
     description: "Early-warning indicators from float consumption, update history, and field productivity." },
-  { id: "aiCopilot", title: "AI Copilot", status: "comingSoon",
-    description: "Natural-language Q&A grounded in your actual, authorized schedule data." },
+  { id: "aiCopilot", title: "AI Copilot", status: "live", navView: "aiCopilot",
+    description: "Natural-language Q&A grounded in your actual, authorized schedule data. External AI processing is off by default until explicitly authorized." },
   { id: "decisionMemory", title: "Decision Memory", status: "comingSoon",
     description: "Track proposed recovery actions against predicted vs. actual outcomes." },
 ];

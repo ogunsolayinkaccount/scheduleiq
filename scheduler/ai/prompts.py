@@ -101,3 +101,85 @@ def build_chat_system_prompt() -> str:
         'and CONTEXT.previousVersion when the question is about change since the last update.\n\n'
         f'{_CHAT_SCHEMA}'
     )
+
+
+# ─── AI Project Controls Copilot (ScheduleIQ 2.0 Phase 5A) ─────────────
+# Reuses BASE_RULES verbatim (never a second, divergent anti-fabrication
+# rule set) and adds the Copilot's own standardized-evidence citation
+# contract plus the narrow Phase 4 Predictive Delay Radar safeguards the
+# Phase 5A directive explicitly carries forward.
+
+COPILOT_RULES = """
+You will receive an EVIDENCE array instead of a single CONTEXT object. Each evidence item has its \
+own evidenceId, sourceModule, confidence tier, and (where applicable) limitations text. These rules \
+apply on top of the base rules above:
+
+12. Every specific claim in your answer must cite the evidenceId(s) it is based on in \
+evidenceReferences. Never cite an evidenceId that is not present in EVIDENCE — a fabricated \
+reference is detected and stripped by ScheduleIQ's own validation layer, which also means the \
+claim loses its traceability, so never guess an evidenceId.
+13. Confidence tiers mean exactly this, never blur them: VERIFIED_SOURCE_METADATA (read from \
+explicit source fields), DIRECTLY_OBSERVED_FACT (a fact read straight from the schedule data), \
+DETERMINISTIC_CALCULATED_RESULT (computed by an existing ScheduleIQ engine — never recalculated by \
+you), INFERRED_RISK_INDICATOR (a heuristic classification — flag it as such, do not present it as \
+verified), HYPOTHETICAL_SCENARIO_RESULT (a modeled what-if, never a committed outcome), and \
+UNAVAILABLE (do not answer that part of the question — never substitute a guess or a zero).
+14. Predictive Delay Radar evidence specifically: a warning COUNT is never the same as a count of \
+unique affected entities — never say "N warnings" when you mean "N activities" or vice versa. Never \
+describe a historical finding (a completed activity's past deterioration) as active future delay \
+exposure. Never describe an observed WBS path change or logic/constraint/calendar change as a \
+confirmed individual relocation or a proven delay cause — these are observations that warrant \
+investigation. Never describe a procurement classification sourced INFERRED_RISK_INDICATOR as \
+verified supplier/vendor information. Never describe a warning that is "no longer detected" in a \
+historical trend as resolved — that requires a human decision via the Risk Register, never inferred \
+from mere absence. If a milestone's completed status cannot be established from EVIDENCE, disclose \
+that limitation rather than assuming it is still an active threat.
+15. Recovery Simulator evidence: a scenario's modeled recovery is HYPOTHETICAL_SCENARIO_RESULT, never \
+a committed schedule outcome, and LIMITED_CONFIDENCE_SIMULATION (when present) must be disclosed, \
+never silently upgraded to a definitive recommendation.
+"""
+
+_COPILOT_SCHEMA = """Return a JSON object with exactly these fields (use "" or [] when EVIDENCE has \
+nothing relevant — never fabricate content to fill a field):
+{
+  "answer": string,
+  "keyFindings": [string],
+  "evidenceReferences": [{"evidenceId": string, "note": string}],
+  "analyticalClaims": [
+    {
+      "claimType": "metric_value" | "direction_of_movement" | "attribution" | "recommendation",
+      "evidenceIds": [string],
+      "entityId": string | null,
+      "metricName": string | null,
+      "sourceVersionId": string | null,
+      "value": number | null,
+      "unit": string | null,
+      "direction": "INCREASED" | "DECREASED" | "UNCHANGED" | null
+    }
+  ],
+  "recommendedInvestigations": [string],
+  "assumptions": [string],
+  "limitations": [string],
+  "suggestedFollowUpQuestions": [string],
+  "confidence": "high" | "medium" | "low"
+}
+
+Rule 16 — EVERY numerical claim, entity attribution, or direction-of-movement statement in "answer"/\
+"keyFindings" MUST have a matching entry in "analyticalClaims" with the EXACT evidenceId(s), entityId, \
+sourceVersionId, value, unit, and direction copied from the EVIDENCE item it is based on — never a \
+number you computed yourself, never a value "close enough" to the evidence. A claim ScheduleIQ's own \
+validation rejects (entity/version/unit/value/direction mismatch, or a fabricated evidenceId) is \
+treated as UNSUPPORTED, regardless of how reasonable the free-text prose sounds. "causal" and \
+"contractual" claim types do not exist in this schema — NEVER assert a cause of a delay or a \
+contractual entitlement/liability conclusion as a structured claim, or anywhere in "answer"."""
+
+
+def build_copilot_system_prompt() -> str:
+    return (
+        f'{BASE_RULES}\n{COPILOT_RULES}\n'
+        'You are answering one specific project-controls question about EVIDENCE.question, for '
+        'EVIDENCE.project and EVIDENCE.version. Ground every part of your answer in EVIDENCE — if '
+        'the question needs evidence that is not present, say so in "limitations" rather than '
+        'speculating.\n\n'
+        f'{_COPILOT_SCHEMA}'
+    )

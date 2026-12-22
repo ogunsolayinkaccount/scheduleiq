@@ -37,6 +37,11 @@ DEBUG = os.environ.get("DJANGO_DEBUG", "True") == "True"
 
 ALLOWED_HOSTS = os.environ.get("DJANGO_ALLOWED_HOSTS", "*").split(",")
 
+# Phase 5B item 2 — independent outbound-network safeguard for `manage.py
+# test`, active regardless of whether any individual test remembered to
+# mock a provider call. See scheduler/test_runner.py's own docstring.
+TEST_RUNNER = "scheduler.test_runner.NetworkBlockingDiscoverRunner"
+
 # Phase 3 (Authentication and Authorization) follow-up fix — Django's
 # CsrfViewMiddleware rejects any unsafe request that carries an Origin
 # header not matching request.get_host() (see
@@ -55,6 +60,17 @@ ALLOWED_HOSTS = os.environ.get("DJANGO_ALLOWED_HOSTS", "*").split(",")
 # real deployment sets its own real origin(s) via the env var instead of
 # relying on this dev-only default.
 CSRF_TRUSTED_ORIGINS = os.environ.get("DJANGO_CSRF_TRUSTED_ORIGINS", "http://localhost:5170").split(",")
+
+# Phase 5 closeout — these two gates (scheduler/ai_authorization.py and
+# scheduler/project_access.py) were already written to read them via
+# getattr(settings, NAME, False), but neither was ever actually DEFINED
+# here, so both were permanently hardcoded False regardless of .env.
+# Now genuinely environment-driven, using the exact same fail-closed
+# convention as DJANGO_DEBUG above: only the literal string "True"
+# enables it, so an unset, misspelled, or malformed value (e.g. "true",
+# "1", "yes") stays False rather than erroring or silently matching.
+EXTERNAL_AI_PROCESSING_ENABLED = os.environ.get("EXTERNAL_AI_PROCESSING_ENABLED", "False") == "True"
+PROJECT_ACCESS_CONTROL_ENFORCED = os.environ.get("PROJECT_ACCESS_CONTROL_ENFORCED", "False") == "True"
 
 # ── Applications ──────────────────────────────────────────────────────────────
 INSTALLED_APPS = [

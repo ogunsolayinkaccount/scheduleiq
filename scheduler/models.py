@@ -66,6 +66,19 @@ class Project(models.Model):
     # incremented under select_for_update by the issue-creation view.
     next_issue_number = models.PositiveIntegerField(default=1)
 
+    # Phase 5A (AI Project Controls Copilot Foundation) — a SEPARATE,
+    # explicit per-project authorization for sending this project's
+    # evidence to an EXTERNAL AI provider. Defaults False (fail closed)
+    # and is independent of: (1) the app-level EXTERNAL_AI_PROCESSING_
+    # ENABLED setting (both must be true before any external call is
+    # made — see ai_authorization.py), and (2) a user's own role
+    # (VIEWER/SCHEDULER/ADMINISTRATOR), which only governs whether they
+    # may use the endpoint at all, never whether THIS project's data may
+    # leave ScheduleIQ. An existing AI_PROVIDER/OPENAI_API_KEY
+    # environment configuration is NEVER read as authorization by
+    # itself — see ai_authorization.py's own docstring.
+    external_ai_authorized = models.BooleanField(default=False)
+
     class Meta:
         ordering = ['name']
 
@@ -1112,6 +1125,40 @@ class UserProfile(models.Model):
 
     def __str__(self):
         return f'{self.user.username} ({self.role})'
+
+
+class ProjectMembership(models.Model):
+    """
+    Phase 5B item 3 (Project-Level Authorization Foundation) — explicit
+    user-to-project access, SEPARATE from and never able to exceed the
+    user's own global role (see project_access.py: a VIEWER with
+    membership is still only a VIEWER; membership is an additional
+    RESTRICTION on which projects a non-Administrator may reach, never
+    an additional GRANT of privilege within a project).
+
+    Enforcement is OFF by default (settings.PROJECT_ACCESS_CONTROL_
+    ENFORCED, see project_access.py) — this table exists and can be
+    populated starting now, but today's existing behavior (every
+    authenticated user with the required role can reach every project)
+    is UNCHANGED until an operator deliberately turns enforcement on.
+    This migration creates the table but never rows — no project is
+    silently assigned to any user, and ADMINISTRATOR-role users always
+    bypass this check entirely (see project_access.py), so the existing
+    legitimate project administrator can never be locked out by
+    enabling enforcement later.
+    """
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(_django_settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='project_memberships')
+    project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name='memberships')
+    granted_by = models.ForeignKey(_django_settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    granted_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        unique_together = [('user', 'project')]
+        indexes = [models.Index(fields=['user', 'project'])]
+
+    def __str__(self):
+        return f'{self.user.username} -> {self.project.name}'
 
 
 REPORT_TYPE_CHOICES = [

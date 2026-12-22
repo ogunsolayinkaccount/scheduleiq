@@ -46,7 +46,7 @@ def _meets(role: Optional[str], required: str) -> bool:
     return ROLE_RANK.get(role, -1) >= ROLE_RANK.get(required, 999)
 
 
-def require_role(default: Optional[str] = None, **method_roles: str):
+def require_role(default: Optional[str] = None, project_pk_kwarg: Optional[str] = 'pk', **method_roles: str):
     """Decorator. `default` is the role required for any HTTP method not
     named in `method_roles`; `method_roles` lets ONE view that branches
     internally on request.method (e.g. GET is read-only, DELETE is
@@ -64,6 +64,35 @@ def require_role(default: Optional[str] = None, **method_roles: str):
     anything from the request body/headers as an identity claim — only
     request.user, which Django's session middleware has already verified
     against the server-side session store.
+
+    Phase 5D (Enterprise Project Isolation) — `project_pk_kwarg` adds a
+    SECOND, independent check after the role floor: if this kwarg is
+    present in the URL (every `projects/<pk>/...` route in this codebase
+    uses `pk` for the Project id — confirmed by inspecting every such
+    route, never `project_id` or anything else), the matching Project is
+    resolved ONCE here and user_can_access_project() is applied, exactly
+    like the role check above (401/403 before the view body ever runs).
+
+    This is a SINGLE, CENTRAL change covering every endpoint already
+    using this decorator with the default 'pk' kwarg — never 78 separate
+    per-view edits. It is a true no-op today: project_access.
+    is_project_access_control_enforced() defaults False, so the extra
+    Project lookup is skipped entirely (not even attempted) unless an
+    operator deliberately turns enforcement on — see project_access.py's
+    own docstring for why that default is deliberate.
+
+    `project_pk_kwarg='pk'` (the default) is a claim that this route's
+    `pk` names a Project — fail CLOSED (404, never silently proceed) if
+    that claim doesn't hold once enforcement is on, rather than inferring
+    "not project-scoped" from an empty lookup. A route whose `pk` names a
+    different model (e.g. threshold_profile_detail's `pk` is a
+    ThresholdProfile, not a Project) must say so explicitly by passing
+    `project_pk_kwarg=None` — it is never inferred from the lookup
+    failing, so a real project-scoped route with a stale/bad id can't
+    silently fall through. This parameter is intentionally NOT folded
+    into `role_requirements` below — that attribute remains the exact
+    pre-existing shape test_permission_audit.py already compares against
+    byte-for-byte.
     """
     def decorator(view_func):
         @wraps(view_func)
@@ -78,6 +107,15 @@ def require_role(default: Optional[str] = None, **method_roles: str):
                         {'error': f'This action requires the {required.title()} role or higher.'},
                         status=403,
                     )
+            if project_pk_kwarg and project_pk_kwarg in kwargs:
+                from .project_access import is_project_access_control_enforced, user_can_access_project
+                if is_project_access_control_enforced():
+                    from .models import Project
+                    project = Project.objects.filter(pk=kwargs[project_pk_kwarg]).first()
+                    if project is None:
+                        return JsonResponse({'error': 'Project not found.'}, status=404)
+                    if not user_can_access_project(request.user, project):
+                        return JsonResponse({'error': 'You are not authorized to access this project.'}, status=403)
             return view_func(request, *args, **kwargs)
         # Makes the permission matrix MACHINE-AUDITABLE rather than only
         # documented in prose: scheduler/tests/test_permission_audit.py

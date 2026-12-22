@@ -1,12 +1,21 @@
 import json
 from unittest.mock import MagicMock, patch
 
-from django.test import SimpleTestCase, TestCase
+from django.test import SimpleTestCase, TestCase, override_settings
 
 from scheduler.ai import NullProvider, OpenAIProvider, get_provider
 from scheduler.ai.providers.base import AIResponse
-from scheduler.models import Project, ScheduleUpload
+from scheduler.models import AuditLog, Project, ScheduleUpload
 from .fixtures import make_activity
+
+# Phase 5A — authorize_external_ai() now gates EVERY external-provider
+# call (AI Review, AI Chat, and the Copilot) on BOTH the app-level
+# EXTERNAL_AI_PROCESSING_ENABLED setting AND the project's own
+# external_ai_authorized flag — an existing AI_PROVIDER/OPENAI_API_KEY
+# environment configuration (or a mocked provider in a test) is no
+# longer enough by itself. Tests below that exercise the "provider
+# actually gets called" path must explicitly grant both.
+_EXTERNAL_AI_AUTHORIZED = override_settings(EXTERNAL_AI_PROCESSING_ENABLED=True)
 
 
 class NullProviderTests(SimpleTestCase):
@@ -132,10 +141,58 @@ class GetProviderTests(SimpleTestCase):
     def test_openai_without_key_falls_back_to_null(self):
         self.assertIsInstance(get_provider(), NullProvider)
 
+    @patch.dict('os.environ', {'AI_PROVIDER': 'openai', 'OPENAI_API_KEY': 'sk-test'}, clear=True)
+    def test_api_mode_defaults_to_chat_completions_when_unset(self):
+        self.assertEqual(get_provider().api_mode, 'chat_completions')
+
+    @patch.dict('os.environ', {
+        'AI_PROVIDER': 'openai', 'OPENAI_API_KEY': 'sk-test', 'OPENAI_MODEL': 'gpt-6.2-sol',
+        'OPENAI_API_MODE': 'responses', 'OPENAI_REASONING_EFFORT': 'medium',
+    }, clear=True)
+    def test_responses_api_mode_and_model_and_reasoning_effort_are_read_from_env(self):
+        provider = get_provider()
+        self.assertEqual(provider.model, 'gpt-6.2-sol')
+        self.assertEqual(provider.api_mode, 'responses')
+        self.assertEqual(provider.reasoning_effort, 'medium')
+
+    @patch.dict('os.environ', {'AI_PROVIDER': 'openai', 'OPENAI_API_KEY': 'sk-test'}, clear=True)
+    def test_reasoning_effort_defaults_to_none_when_unset(self):
+        self.assertIsNone(get_provider().reasoning_effort)
+
+    @patch.dict('os.environ', {'AI_PROVIDER': 'openai', 'OPENAI_API_KEY': 'sk-test'}, clear=True)
+    def test_max_output_tokens_defaults_to_1000_when_unset(self):
+        self.assertEqual(get_provider().max_output_tokens, 1000)
+
+    @patch.dict('os.environ', {'AI_PROVIDER': 'openai', 'OPENAI_API_KEY': 'sk-test', 'OPENAI_MAX_OUTPUT_TOKENS': '2500'}, clear=True)
+    def test_max_output_tokens_accepts_a_valid_value_within_the_ceiling(self):
+        self.assertEqual(get_provider().max_output_tokens, 2500)
+
+    @patch.dict('os.environ', {'AI_PROVIDER': 'openai', 'OPENAI_API_KEY': 'sk-test', 'OPENAI_MAX_OUTPUT_TOKENS': 'not-a-number'}, clear=True)
+    def test_max_output_tokens_falls_back_to_default_when_malformed(self):
+        self.assertEqual(get_provider().max_output_tokens, 1000)
+
+    @patch.dict('os.environ', {'AI_PROVIDER': 'openai', 'OPENAI_API_KEY': 'sk-test', 'OPENAI_MAX_OUTPUT_TOKENS': '0'}, clear=True)
+    def test_max_output_tokens_falls_back_to_default_when_zero(self):
+        self.assertEqual(get_provider().max_output_tokens, 1000)
+
+    @patch.dict('os.environ', {'AI_PROVIDER': 'openai', 'OPENAI_API_KEY': 'sk-test', 'OPENAI_MAX_OUTPUT_TOKENS': '-5'}, clear=True)
+    def test_max_output_tokens_falls_back_to_default_when_negative(self):
+        self.assertEqual(get_provider().max_output_tokens, 1000)
+
+    @patch.dict('os.environ', {'AI_PROVIDER': 'openai', 'OPENAI_API_KEY': 'sk-test', 'OPENAI_MAX_OUTPUT_TOKENS': '999999'}, clear=True)
+    def test_max_output_tokens_falls_back_to_default_when_above_the_ceiling(self):
+        self.assertEqual(get_provider().max_output_tokens, 1000)
+
+    @patch.dict('os.environ', {'AI_PROVIDER': 'openai', 'OPENAI_API_KEY': 'sk-test', 'OPENAI_MAX_OUTPUT_TOKENS': '4000'}, clear=True)
+    def test_max_output_tokens_accepts_the_ceiling_value_itself(self):
+        self.assertEqual(get_provider().max_output_tokens, 4000)
+
 
 class _MockProvider:
     """Simple stand-in used to drive the AI endpoints without any network
     call — mirrors the real provider's is_configured()/complete() shape."""
+
+    name = 'mock'
 
     def __init__(self, configured=True, response_text=None, error=None):
         self._configured = configured
@@ -168,7 +225,13 @@ class AiReviewApiTests(TestCase):
         self.assertIn('context', body)
         self.assertIn('riskOverall', body['context'])
 
+    def _authorize_project_for_external_ai(self):
+        self.project.external_ai_authorized = True
+        self.project.save(update_fields=['external_ai_authorized'])
+
+    @_EXTERNAL_AI_AUTHORIZED
     def test_successful_structured_response(self):
+        self._authorize_project_for_external_ai()
         review_json = json.dumps({
             'executiveSummary': 'Schedule is at risk due to negative float.',
             'overallCondition': 'At Risk', 'criticalPath': '', 'progress': '',
@@ -183,18 +246,47 @@ class AiReviewApiTests(TestCase):
         body = resp.json()
         self.assertTrue(body['configured'])
         self.assertEqual(body['review']['overallCondition'], 'At Risk')
+        self.assertTrue(AuditLog.objects.filter(action='AI_REVIEW_REQUEST', object_id=str(self.project.id), outcome='SUCCESS').exists())
 
+    def test_denied_authorization_is_audited_too(self):
+        mock_provider = _MockProvider(response_text='{}')
+        with patch('scheduler.views.get_provider', return_value=mock_provider):
+            self.client.get(f'/api/projects/{self.project.id}/ai-review/')
+        log = AuditLog.objects.filter(action='AI_REVIEW_REQUEST').latest('timestamp')
+        self.assertEqual(log.new_value['authorizationOutcome'], 'DENIED')
+
+    @_EXTERNAL_AI_AUTHORIZED
     def test_provider_error_returns_502(self):
+        self._authorize_project_for_external_ai()
         with patch('scheduler.views.get_provider', return_value=_MockProvider(error='rate limited')):
             resp = self.client.get(f'/api/projects/{self.project.id}/ai-review/')
         self.assertEqual(resp.status_code, 502)
         self.assertEqual(resp.json()['error'], 'rate limited')
 
+    @_EXTERNAL_AI_AUTHORIZED
     def test_malformed_json_from_provider_returns_502(self):
+        self._authorize_project_for_external_ai()
         with patch('scheduler.views.get_provider', return_value=_MockProvider(response_text='not json')):
             resp = self.client.get(f'/api/projects/{self.project.id}/ai-review/')
         self.assertEqual(resp.status_code, 502)
         self.assertIn('malformed', resp.json()['error'])
+
+    def test_configured_provider_without_external_ai_authorization_is_never_called(self):
+        # Phase 5A — the exact "cannot bypass new safeguards" regression:
+        # a provider that WOULD succeed must never be reached when
+        # external AI processing isn't authorized, app-level or project-level.
+        review_json = json.dumps({'executiveSummary': 'should never be seen', 'overallCondition': '',
+                                   'criticalPath': '', 'progress': '', 'majorVariance': '', 'milestones': '',
+                                   'engineeringRisks': '', 'procurementRisks': '', 'constructionRisks': '',
+                                   'topAreasOfConcern': [], 'positiveTrends': [], 'recoveryOpportunities': [],
+                                   'questionsForProjectTeam': [], 'recommendedMeetingDiscussionPoints': []})
+        mock_provider = _MockProvider(response_text=review_json)
+        with patch('scheduler.views.get_provider', return_value=mock_provider):
+            resp = self.client.get(f'/api/projects/{self.project.id}/ai-review/')
+        body = resp.json()
+        self.assertFalse(body['configured'])
+        self.assertFalse(body['externalAiAuthorization']['allowed'])
+        self.assertIn('context', body)
 
 
 class AiChatApiTests(TestCase):
@@ -221,7 +313,10 @@ class AiChatApiTests(TestCase):
         self.assertFalse(body['configured'])
         self.assertEqual(body['focus'], {'area': 'Area C'})
 
+    @_EXTERNAL_AI_AUTHORIZED
     def test_successful_chat_response_with_references(self):
+        self.project.external_ai_authorized = True
+        self.project.save(update_fields=['external_ai_authorized'])
         chat_json = json.dumps({
             'answer': 'Area C has 1 negative-float activity.',
             'references': [{'activityId': 'A1', 'note': 'negative float'}],
@@ -236,6 +331,18 @@ class AiChatApiTests(TestCase):
         self.assertTrue(body['configured'])
         self.assertEqual(body['references'][0]['activityId'], 'A1')
         self.assertEqual(body['confidence'], 'high')
+        self.assertTrue(AuditLog.objects.filter(action='AI_CHAT_REQUEST', object_id=str(self.project.id), outcome='SUCCESS').exists())
+
+    def test_configured_provider_without_external_ai_authorization_is_never_called(self):
+        chat_json = json.dumps({'answer': 'should never be seen', 'references': [], 'confidence': 'high'})
+        with patch('scheduler.views.get_provider', return_value=_MockProvider(response_text=chat_json)):
+            resp = self.client.post(
+                f'/api/projects/{self.project.id}/ai-chat/',
+                data=json.dumps({'question': 'Why is Area C late?'}), content_type='application/json',
+            )
+        body = resp.json()
+        self.assertFalse(body['configured'])
+        self.assertFalse(body['externalAiAuthorization']['allowed'])
 
 
 class AiChatBaselineResolutionTests(TestCase):

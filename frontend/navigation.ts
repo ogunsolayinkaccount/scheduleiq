@@ -78,7 +78,7 @@ export const NAV_GROUPS: NavGroup[] = [
       { id: "timeMachine", label: "Project Time Machine", view: "timeMachine" },
       { id: "recoverySimulator", label: "Recovery Simulator", view: "recoverySimulator" },
       { id: "delayRadar", label: "Predictive Delay Radar", view: "delayRadar" },
-      { id: "aiCopilot", label: "AI Copilot", view: "", comingSoon: true },
+      { id: "aiCopilot", label: "AI Copilot", view: "aiCopilot" },
       { id: "decisionMemory", label: "Decision Memory", view: "", comingSoon: true },
     ],
   },
@@ -103,6 +103,7 @@ export const NAV_GROUPS: NavGroup[] = [
     items: [
       { id: "userSettings", label: "User Settings", view: "", comingSoon: true },
       { id: "themePreferences", label: "Theme Preferences", view: "", isThemeToggle: true },
+      { id: "projectMembers", label: "Project Membership", view: "projectMembers" },
       { id: "adminFeatures", label: "Authorized Administrative Features", view: "", comingSoon: true },
     ],
   },
